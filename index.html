@@ -1,0 +1,2121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#101628">
+<title>Chi Circle — KoiFlame</title>
+<style>
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #101628;
+    overflow: hidden;
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    touch-action: none;
+    overscroll-behavior: none;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  #c {
+    position: fixed;
+    left: 0;
+    top: 0;
+    touch-action: none;
+    display: block;
+    cursor: crosshair;
+  }
+  #safe {
+    position: fixed;
+    pointer-events: none;
+    visibility: hidden;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right)
+      env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+  #testout {
+    display: none;
+    position: fixed;
+    z-index: 5;
+    left: 0;
+    top: 0;
+    right: 0;
+    max-height: 100%;
+    overflow: auto;
+    margin: 0;
+    padding: 12px;
+    color: #f4efe6;
+    background: rgba(6, 8, 16, 0.88);
+    font: 12px/1.45 ui-monospace, monospace;
+    white-space: pre-wrap;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="safe"></div>
+<pre id="testout"></pre>
+<script>
+"use strict";
+
+/* Chi Circle — KoiFlame
+   Circle score = 46% roundness + 28% closure + 26% consistency.
+   Constants live in SCORE so the README and the game stay aligned. */
+
+const SCORE = {
+  cvRef: 0.40,
+  gapRef: 0.85,
+  speedFloor: 0.15,
+  speedRef: 0.70,
+  radiusTol: 0.50,
+  speedTol: 0.55,
+  wRound: 0.46,
+  wClose: 0.28,
+  wCons: 0.26,
+  intraMix: 0.35,
+  matchRadius: 0.55,
+  roughBelow: 60,
+  perfectAt: 85,
+  hold: 3.0,
+  spreadLo: 0.55,
+  spreadHi: 0.04,
+  spreadCount: 0.8,
+  speedLo: 820,
+  speedHi: 1750,
+  speedCount: 0.1,
+  previewLo: 78,
+  previewHi: 210,
+};
+
+const TIER_COLOR = {
+  rough: "#9eb0c6",
+  clean: "#f4f7fb",
+  perfect: "#ffd56a",
+};
+
+const TAU = Math.PI * 2;
+const FONT = '"Avenir Next", "Segoe UI", Helvetica, Arial, sans-serif';
+const DISPLAY = 'Palatino, "Palatino Linotype", "Iowan Old Style", Georgia, serif';
+
+const KINDS = {
+  apple:  { r: 34, score: 10, fill: ["#ff6a55", "#c42832"], leaf: "#6fbf52", stem: "#6a3a28" },
+  orange: { r: 32, score: 10, fill: ["#ffc15a", "#ef6c12"], leaf: "#78b84a", dimple: true },
+  melon:  { r: 46, score: 16, fill: ["#c6ee78", "#2c9a48"], stripes: true },
+  plum:   { r: 30, score: 12, fill: ["#e2a0ff", "#7a3088"], leaf: "#78b84a" },
+  lemon:  { r: 28, score: 10, fill: ["#ffe56b", "#e0ae22"], leaf: "#8bc85a", oval: 1.28 },
+};
+
+function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+
+function tierOf(score) {
+  if (score >= SCORE.perfectAt) return "perfect";
+  if (score >= SCORE.roughBelow) return "clean";
+  return "rough";
+}
+
+function fitCircle(pts) {
+  const n = pts.length;
+  if (n < 3) return { ok: false };
+  let mx = 0, my = 0;
+  for (const p of pts) { mx += p.x; my += p.y; }
+  mx /= n; my /= n;
+  let Suu = 0, Svv = 0, Suv = 0, Suuu = 0, Svvv = 0, Suvv = 0, Svuu = 0;
+  for (const p of pts) {
+    const u = p.x - mx, v = p.y - my;
+    const uu = u * u, vv = v * v;
+    Suu += uu; Svv += vv; Suv += u * v;
+    Suuu += uu * u; Svvv += vv * v;
+    Suvv += u * vv; Svuu += v * uu;
+  }
+  const det = Suu * Svv - Suv * Suv;
+  if (Math.abs(det) < 1e-4) return { ok: false, x: mx, y: my, r: 0 };
+  const uc = (0.5 * (Suuu + Suvv) * Svv - Suv * 0.5 * (Svvv + Svuu)) / det;
+  const vc = (Suu * 0.5 * (Svvv + Svuu) - 0.5 * (Suuu + Suvv) * Suv) / det;
+  const x = uc + mx;
+  const y = vc + my;
+  let r = 0;
+  for (const p of pts) r += Math.hypot(p.x - x, p.y - y);
+  r /= n;
+  if (!isFinite(r) || r <= 0) return { ok: false };
+  return { ok: true, x, y, r };
+}
+
+function smoothOpen(pts) {
+  const n = pts.length;
+  if (n < 5) return pts.map((p) => ({ x: p.x, y: p.y, t: p.t }));
+  const out = new Array(n);
+  out[0] = { x: pts[0].x, y: pts[0].y, t: pts[0].t };
+  out[n - 1] = { x: pts[n - 1].x, y: pts[n - 1].y, t: pts[n - 1].t };
+  for (let i = 1; i < n - 1; i++) {
+    const a = pts[i - 1], b = pts[i], c = pts[i + 1];
+    out[i] = { x: (a.x + 2 * b.x + c.x) / 4, y: (a.y + 2 * b.y + c.y) / 4, t: b.t };
+  }
+  return out;
+}
+
+function computeTurn(pts) {
+  let pos = 0, neg = 0, path = 0, prevAng = null;
+  let prev = pts[0];
+  for (let i = 1; i < pts.length; i++) {
+    const dx = pts[i].x - prev.x;
+    const dy = pts[i].y - prev.y;
+    const seg = Math.hypot(dx, dy);
+    if (seg < 3) continue;
+    path += seg;
+    const ang = Math.atan2(dy, dx);
+    if (prevAng !== null) {
+      let d = ang - prevAng;
+      while (d > Math.PI) d -= TAU;
+      while (d < -Math.PI) d += TAU;
+      if (d >= 0) pos += d;
+      else neg -= d;
+    }
+    prevAng = ang;
+    prev = pts[i];
+  }
+  return { signed: pos - neg, reverse: Math.min(pos, neg), path, pos, neg };
+}
+
+/* Turning is measured on a smoothed copy so finger jitter still counts as
+   a loop. The returned points are the original samples, so the score still
+   sees the real wobble. */
+function detectionPath(pts) {
+  const n = pts.length;
+  if (n < 7) return pts;
+  const out = new Array(n);
+  for (let i = 0; i < n; i++) {
+    if (i < 2 || i > n - 3) {
+      out[i] = pts[i];
+    } else {
+      let x = 0, y = 0;
+      for (let k = -2; k <= 2; k++) { x += pts[i + k].x; y += pts[i + k].y; }
+      out[i] = { x: x / 5, y: y / 5, t: pts[i].t };
+    }
+  }
+  return out;
+}
+
+/* Walk a stroke window. Returns pending, slide (keep trimming a straight
+   swipe), reset (give up on this window), or loop (a completed circle,
+   trimmed to its closest closure). */
+function analyzeAttempt(pts, opts) {
+  const finalize = !!(opts && opts.finalize);
+  const minR = (opts && opts.minR) || 32;
+  const maxR = (opts && opts.maxR) || 400;
+  const n = pts.length;
+  const empty = { type: "pending", signed: 0, reverse: 0, path: 0 };
+  if (n < 8) return empty;
+  const work = detectionPath(pts);
+
+  const cumSign = new Float64Array(n);
+  const cumRev = new Float64Array(n);
+  const cumPath = new Float64Array(n);
+  let prevAng = null;
+  let prevI = 0;
+  let pos = 0, neg = 0, path = 0;
+  for (let i = 1; i < n; i++) {
+    const dx = work[i].x - work[prevI].x;
+    const dy = work[i].y - work[prevI].y;
+    const seg = Math.hypot(dx, dy);
+    if (seg >= 3) {
+      path += seg;
+      const ang = Math.atan2(dy, dx);
+      if (prevAng !== null) {
+        let d = ang - prevAng;
+        while (d > Math.PI) d -= TAU;
+        while (d < -Math.PI) d += TAU;
+        if (Math.abs(d) >= 0.04) {
+          if (d >= 0) pos += d;
+          else neg -= d;
+        }
+      }
+      prevAng = ang;
+      prevI = i;
+    }
+    cumSign[i] = pos - neg;
+    cumRev[i] = Math.min(pos, neg);
+    cumPath[i] = path;
+  }
+  const signed = pos - neg;
+  const reverse = Math.min(pos, neg);
+  const base = { signed, reverse, path };
+
+  if (Math.abs(signed) < 0.32 && path > 130) return { type: "slide", ...base };
+  if (reverse > 2.6 && Math.abs(signed) < 1.5 && path > 160) return { type: "reset", ...base };
+
+  const MIN_TURN = 5.05;
+  let minGap = Infinity;
+  let minIdx = -1;
+  for (let i = 2; i < n; i++) {
+    if (Math.abs(cumSign[i]) < MIN_TURN) continue;
+    const gap = Math.hypot(work[i].x - work[0].x, work[i].y - work[0].y);
+    if (gap < minGap) { minGap = gap; minIdx = i; }
+  }
+  if (minIdx < 0) return { type: "pending", ...base };
+
+  const loop = pts.slice(0, minIdx + 1);
+  const roughR = bboxRadius(work.slice(0, minIdx + 1));
+  if (!(roughR >= minR && roughR <= maxR)) {
+    if (Math.abs(signed) > 6.6 || finalize) return { type: "reset", ...base };
+    return { type: "pending", ...base };
+  }
+  const loopRev = cumRev[minIdx];
+  const loopSign = Math.abs(cumSign[minIdx]);
+  if (loopRev > 1.6 && loopRev > loopSign * 0.55) {
+    if (Math.abs(signed) > 6.6 || finalize) return { type: "reset", ...base };
+    return { type: "pending", ...base };
+  }
+  const endGap = Math.hypot(work[n - 1].x - work[0].x, work[n - 1].y - work[0].y);
+  const grew = endGap > minGap + Math.max(8, roughR * 0.1);
+  const passed = minIdx <= n - 2 && grew;
+  const overshot = Math.abs(cumSign[n - 1]) > 6.7;
+  const closedEnough = minGap < roughR * 0.62;
+  if (!closedEnough) {
+    if (overshot || (finalize && Math.abs(signed) > 6.4)) return { type: "reset", ...base };
+    return { type: "pending", ...base };
+  }
+  if (!(passed || finalize || overshot)) return { type: "pending", ...base };
+  if (cumPath[minIdx] < Math.PI * roughR * 1.05) return { type: "pending", ...base };
+  if (loop.length < 8) return { type: "pending", ...base };
+  return { type: "loop", endOffset: minIdx, pts: loop, roughR, minGap, ...base };
+}
+
+function bboxRadius(pts) {
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const p of pts) {
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+  return ((maxX - minX) + (maxY - minY)) / 4;
+}
+
+function scoreLoop(rawPts, prev) {
+  const pts = smoothOpen(rawPts);
+  const fit = fitCircle(pts);
+  if (!fit.ok) return { accepted: false, reason: "fit" };
+  const rs = pts.map((p) => Math.hypot(p.x - fit.x, p.y - fit.y));
+  const R = rs.reduce((a, b) => a + b, 0) / rs.length;
+  let varR = 0;
+  for (const r of rs) varR += (r - R) * (r - R);
+  const std = Math.sqrt(varR / rs.length);
+  const cv = std / R;
+  const roundness = clamp(1 - cv / SCORE.cvRef, 0, 1);
+  const gap = Math.hypot(pts[0].x - pts[pts.length - 1].x, pts[0].y - pts[pts.length - 1].y);
+  const closure = clamp(1 - (gap / R) / SCORE.gapRef, 0, 1);
+
+  const speeds = [];
+  let path = 0;
+  for (let i = 1; i < pts.length; i++) {
+    const d = Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+    const dt = Math.max(1, pts[i].t - pts[i - 1].t);
+    if (d >= 2) { path += d; speeds.push(d / dt); }
+  }
+  let meanS = 0;
+  for (const s of speeds) meanS += s;
+  meanS = speeds.length ? meanS / speeds.length : 0;
+  let varS = 0;
+  for (const s of speeds) varS += (s - meanS) * (s - meanS);
+  const cvV = meanS > 0 && speeds.length ? Math.sqrt(varS / speeds.length) / meanS : 1;
+  const intra = clamp(1 - Math.max(0, cvV - SCORE.speedFloor) / SCORE.speedRef, 0, 1);
+  const duration = Math.max(1, pts[pts.length - 1].t - pts[0].t);
+  const V = path / duration;
+
+  let consistency = intra;
+  let radiusSim = null, speedSim = null;
+  if (prev && prev.R > 0 && prev.V > 0) {
+    radiusSim = clamp(1 - (Math.abs(R - prev.R) / prev.R) / SCORE.radiusTol, 0, 1);
+    speedSim = clamp(1 - (Math.abs(V - prev.V) / prev.V) / SCORE.speedTol, 0, 1);
+    const match = SCORE.matchRadius * radiusSim + (1 - SCORE.matchRadius) * speedSim;
+    consistency = SCORE.intraMix * intra + (1 - SCORE.intraMix) * match;
+  }
+  const score01 = SCORE.wRound * roundness + SCORE.wClose * closure + SCORE.wCons * consistency;
+  const score = clamp(Math.round(score01 * 100), 0, 100);
+  return {
+    accepted: cv < 0.48 && R > 0 && isFinite(score),
+    score,
+    tier: tierOf(score),
+    roundness, closure, consistency, cv, R, V, gap,
+    cx: fit.x, cy: fit.y, intra, radiusSim, speedSim, cvV,
+  };
+}
+
+function chargeQuality(charges) {
+  if (!charges.length) return 0;
+  let s = 0;
+  for (const c of charges) s += c.score;
+  return s / (charges.length * 100);
+}
+
+function aimSpread(charges) {
+  const q = chargeQuality(charges);
+  const n = charges.length;
+  return lerp(SCORE.spreadLo, SCORE.spreadHi, q) * lerp(1, SCORE.spreadCount, (n - 1) / 2);
+}
+
+function throwSpeed(charges) {
+  const q = chargeQuality(charges);
+  const n = charges.length;
+  return lerp(SCORE.speedLo, SCORE.speedHi, q) * (1 + SCORE.speedCount * (n - 1));
+}
+
+function previewLength(charges) {
+  const q = chargeQuality(charges);
+  const n = charges.length;
+  return lerp(SCORE.previewLo, SCORE.previewHi, q) * (0.8 + 0.1 * n);
+}
+
+function pierceOf(charges) {
+  let p = 0;
+  for (const c of charges) p += c.tier === "perfect" ? 2 : 1;
+  return p;
+}
+
+function isKoi(charges) {
+  return charges.length === 3 && charges.every((c) => c.tier === "perfect");
+}
+
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d", { alpha: false });
+const params = new URLSearchParams(location.search);
+const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+let W = 360, H = 640, dpr = 1;
+let safe = { top: 0, right: 0, bottom: 0, left: 0 };
+let phase = "title";
+let score = 0, best = 0, lives = 3, combo = 0, lastHit = 0;
+let charges = [];
+let prevSample = null;
+let lastCircle = null;
+let armed = false;
+let aim = -Math.PI / 2;
+let decayLeft = 0;
+let koiWas = false;
+let pointer = null;
+let activeId = null;
+let fruits = [], bombs = [], halves = [], shots = [], particles = [], popups = [], ghosts = [], trail = [], slashes = [];
+let idSeq = 1;
+let spawnIn = 0.5;
+let playTime = 0;
+let fruitsSinceBomb = 0;
+let shake = 0, lifeFlash = 0, goldFlash = 0;
+let announce = null;
+let throwT = 0, throwAngle = -Math.PI / 2;
+let ending = 0, overAt = 0;
+let muted = false;
+let holdSpawns = false;
+let frozen = false;
+let anim = 0;
+let hintAge = 0;
+let actx = null;
+let pipPulse = 0;
+
+try { best = Number(localStorage.getItem("koiflame-best")) || 0; } catch (e) { best = 0; }
+
+const STARS = [
+  [0.08, 0.08], [0.16, 0.18], [0.22, 0.05], [0.31, 0.14], [0.4, 0.07],
+  [0.52, 0.12], [0.63, 0.06], [0.7, 0.2], [0.86, 0.08], [0.92, 0.16],
+  [0.12, 0.28], [0.48, 0.22], [0.78, 0.3], [0.28, 0.24], [0.58, 0.18],
+];
+
+function readSafe() {
+  const probe = document.getElementById("safe");
+  const cs = getComputedStyle(probe);
+  safe = {
+    top: parseFloat(cs.paddingTop) || 0,
+    right: parseFloat(cs.paddingRight) || 0,
+    bottom: parseFloat(cs.paddingBottom) || 0,
+    left: parseFloat(cs.paddingLeft) || 0,
+  };
+}
+
+function resize() {
+  readSafe();
+  const vv = window.visualViewport;
+  W = Math.max(1, Math.round(vv ? vv.width : window.innerWidth));
+  H = Math.max(1, Math.round(vv ? vv.height : window.innerHeight));
+  dpr = Math.min(window.devicePixelRatio || 1, 3);
+  canvas.style.left = ((vv && vv.offsetLeft) || 0) + "px";
+  canvas.style.top = ((vv && vv.offsetTop) || 0) + "px";
+  canvas.style.width = W + "px";
+  canvas.style.height = H + "px";
+  canvas.width = Math.round(W * dpr);
+  canvas.height = Math.round(H * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+
+function radiusLimits() {
+  const short = Math.min(W, H);
+  return { minR: Math.max(32, short * 0.055), maxR: short * 0.48 };
+}
+
+function gravity() { return H * 2.05; }
+
+function ninjaFeet() {
+  return { x: W * 0.5, y: H - safe.bottom - 78 };
+}
+
+function handPoint() {
+  const feet = ninjaFeet();
+  const bob = Math.sin(anim * 2.2) * 1.5;
+  return { x: feet.x + 20, y: feet.y - 70 + bob };
+}
+
+function unlockAudio() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  if (!actx) actx = new AC();
+  if (actx.state === "suspended") actx.resume();
+}
+
+function blip(freq, dur, type, gain, slide) {
+  if (muted || !actx) return;
+  try {
+    const t0 = actx.currentTime;
+    const o = actx.createOscillator();
+    const g = actx.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(Math.max(40, freq), t0);
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(40, slide), t0 + dur);
+    g.gain.setValueAtTime(gain, t0);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(g);
+    g.connect(actx.destination);
+    o.start(t0);
+    o.stop(t0 + dur + 0.02);
+  } catch (e) { /* audio is decorative */ }
+}
+
+function addShake(mag) {
+  if (reducedMotion) return;
+  shake = Math.max(shake, mag);
+}
+
+function burst(x, y, color, n, speed, life) {
+  for (let i = 0; i < n; i++) {
+    if (particles.length > 220) particles.shift();
+    const a = Math.random() * TAU;
+    const s = speed * (0.35 + Math.random() * 0.75);
+    particles.push({
+      x, y,
+      vx: Math.cos(a) * s,
+      vy: Math.sin(a) * s - speed * 0.15,
+      life, max: life,
+      color,
+      size: 1.6 + Math.random() * 2.8,
+      g: 780 + Math.random() * 400,
+    });
+  }
+}
+
+function popup(x, y, text, color, life) {
+  const half = Math.min(108, 4.8 * String(text).length);
+  const xx = clamp(x, half + 10, Math.max(half + 10, W - half - 10));
+  let yy = clamp(y, 36, Math.max(36, H - 36));
+  for (const p of popups) {
+    if (Math.hypot(p.x - xx, p.y - yy) < 26) yy -= 24;
+  }
+  popups.push({ x: xx, y: yy, text, color: color || "#f7f1e4", life: life || 0.75, max: life || 0.75 });
+}
+
+function award(base, x, y) {
+  const now = performance.now();
+  if (now - lastHit < 560) combo += 1;
+  else combo = 1;
+  lastHit = now;
+  const pts = base + (combo - 1) * 5;
+  score += pts;
+  popup(x, y - 18, combo > 1 ? "+" + pts + "  ×" + combo : "+" + pts, combo > 2 ? "#ffd56a" : "#f7f1e4", 0.7);
+}
+
+function loseLife() {
+  if (phase !== "play") return;
+  lives -= 1;
+  combo = 0;
+  lifeFlash = 1;
+  addShake(lives <= 0 ? 12 : 8);
+  blip(120, 0.18, "sine", 0.05, 55);
+  if (lives <= 0) {
+    phase = "ending";
+    ending = 0.7;
+    try {
+      if (score > best) {
+        best = score;
+        localStorage.setItem("koiflame-best", String(best));
+      }
+    } catch (e) { /* private mode */ }
+  }
+}
+
+function spawnFruit(kindName, x, y, vx, vy) {
+  const names = Object.keys(KINDS);
+  const kind = kindName || names[(Math.random() * names.length) | 0];
+  const spec = KINDS[kind];
+  fruits.push({
+    id: idSeq++,
+    kind, x, y, vx, vy,
+    r: spec.r * (0.92 + Math.random() * 0.16),
+    rot: Math.random() * TAU,
+    vr: (Math.random() - 0.5) * 2.2,
+  });
+}
+
+function spawnBomb(x, y, vx, vy) {
+  bombs.push({
+    id: idSeq++,
+    x, y, vx, vy,
+    r: 30,
+    rot: Math.random() * TAU,
+    fuse: Math.random() * TAU,
+  });
+}
+
+function launchProduce(forceBomb) {
+  const margin = 46;
+  const fromLeft = Math.random() < 0.5;
+  const x = fromLeft
+    ? margin + Math.random() * W * 0.28
+    : W - margin - Math.random() * W * 0.28;
+  const y = H - safe.bottom - 30;
+  const g = gravity();
+  const rise = H * lerp(0.4, 0.64, Math.random());
+  const vy = -Math.sqrt(2 * g * rise);
+  const tApex = -vy / g;
+  const xTarget = fromLeft ? W * lerp(0.42, 0.82, Math.random()) : W * lerp(0.18, 0.58, Math.random());
+  let vx = (xTarget - x) / Math.max(0.3, tApex);
+  vx = clamp(vx, -W * 0.55, W * 0.55);
+  const difficulty = Math.min(1, playTime / 50);
+  const bombOk = playTime > 8 && fruitsSinceBomb >= 4 && Math.random() < lerp(0.1, 0.2, difficulty);
+  if (forceBomb || bombOk) {
+    spawnBomb(x, y, vx, vy);
+    fruitsSinceBomb = 0;
+  } else {
+    spawnFruit(null, x, y, vx, vy);
+    fruitsSinceBomb += 1;
+  }
+}
+
+function segHits(x1, y1, x2, y2, cx, cy, r) {
+  const dx = x2 - x1, dy = y2 - y1;
+  const fx = x1 - cx, fy = y1 - cy;
+  const a = dx * dx + dy * dy;
+  let t = a < 0.0001 ? 0 : -(fx * dx + fy * dy) / a;
+  t = clamp(t, 0, 1);
+  const px = x1 + dx * t, py = y1 + dy * t;
+  const ex = px - cx, ey = py - cy;
+  return ex * ex + ey * ey <= r * r;
+}
+
+function splitFruit(f, dirx, diry, baseScore) {
+  const idx = fruits.indexOf(f);
+  if (idx < 0) return;
+  fruits.splice(idx, 1);
+  const len = Math.hypot(dirx, diry) || 1;
+  const nx = -diry / len, ny = dirx / len;
+  const cut0 = Math.atan2(ny, nx) - Math.PI / 2;
+  for (const sign of [-1, 1]) {
+    halves.push({
+      x: f.x + nx * sign * 2,
+      y: f.y + ny * sign * 2,
+      vx: f.vx + nx * sign * 160,
+      vy: f.vy + ny * sign * 160 - 40,
+      rot: 0,
+      vr: sign * (3.2 + Math.random()),
+      r: f.r,
+      kind: f.kind,
+      cut0,
+      life: 0.95,
+    });
+  }
+  const spec = KINDS[f.kind];
+  burst(f.x, f.y, spec.fill[0], 14, 220, 0.45);
+  burst(f.x, f.y, spec.fill[1], 8, 140, 0.55);
+  slashes.push({ x: f.x, y: f.y, ang: Math.atan2(diry, dirx), life: 0.09, r: f.r });
+  award(baseScore == null ? spec.score : baseScore, f.x, f.y);
+  blip(520 + Math.random() * 180, 0.06, "triangle", 0.03, 220);
+  if (navigator.vibrate) navigator.vibrate(8);
+}
+
+function explodeBomb(b, fromBlade) {
+  const idx = bombs.indexOf(b);
+  if (idx < 0) return;
+  bombs.splice(idx, 1);
+  burst(b.x, b.y, "#ff8a3a", 22, 320, 0.5);
+  burst(b.x, b.y, "#2a242c", 10, 180, 0.4);
+  burst(b.x, b.y, "#ffd56a", 8, 260, 0.35);
+  if (fromBlade) {
+    loseLife();
+    popup(b.x, b.y - 20, "Bomb", "#ffb4a8", 0.8);
+  } else {
+    award(40, b.x, b.y);
+    blip(180, 0.12, "sine", 0.04, 90);
+  }
+}
+
+function trySlice(a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const fruitSnap = fruits.slice();
+  for (const f of fruitSnap) {
+    if (segHits(a.x, a.y, b.x, b.y, f.x, f.y, f.r)) splitFruit(f, dx, dy);
+  }
+  const bombSnap = bombs.slice();
+  for (const bomb of bombSnap) {
+    if (segHits(a.x, a.y, b.x, b.y, bomb.x, bomb.y, bomb.r)) explodeBomb(bomb, true);
+  }
+}
+
+function addCharge(result) {
+  const wasKoi = isKoi(charges);
+  charges.push({ score: result.score, tier: result.tier, R: result.R, V: result.V });
+  if (charges.length > 3) charges.shift();
+  prevSample = { R: result.R, V: result.V };
+  lastCircle = result;
+  decayLeft = SCORE.hold;
+  pipPulse = 1;
+  const bonus = result.tier === "perfect" ? 15 : result.tier === "clean" ? 6 : 0;
+  if (bonus) score += bonus;
+  ghosts.push({
+    x: result.cx, y: result.cy, r: result.R,
+    tier: result.tier, life: 0.7, max: 0.7,
+  });
+  popup(result.cx, result.cy - result.R - 8, result.score + "%  " + labelTier(result.tier), TIER_COLOR[result.tier], 0.9);
+  if (result.tier === "perfect") {
+    goldFlash = 1;
+    addShake(3.5);
+    for (let i = 0; i < 14; i++) {
+      const a = (i / 14) * TAU;
+      const sp = 50 + Math.random() * 80;
+      if (particles.length > 220) particles.shift();
+      particles.push({
+        x: result.cx + Math.cos(a) * result.R,
+        y: result.cy + Math.sin(a) * result.R,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp,
+        life: 0.42,
+        max: 0.42,
+        color: i % 2 ? "#ffd56a" : "#fff4cc",
+        size: 2 + Math.random() * 1.8,
+        g: 180,
+      });
+    }
+    blip(660, 0.09, "sine", 0.045);
+    blip(990, 0.16, "sine", 0.035);
+    if (navigator.vibrate) navigator.vibrate(14);
+  } else if (result.tier === "clean") {
+    blip(520, 0.08, "sine", 0.03);
+  } else {
+    blip(240, 0.07, "triangle", 0.028);
+  }
+  const nowKoi = isKoi(charges);
+  if (nowKoi && !wasKoi) {
+    announce = { text: "KOI FLAME", sub: "Flick to release", life: 1.15, max: 1.15 };
+    addShake(6);
+    goldFlash = 1;
+    blip(220, 0.22, "sine", 0.04, 660);
+    blip(880, 0.18, "triangle", 0.03);
+  }
+  koiWas = nowKoi;
+}
+
+function labelTier(tier) {
+  if (tier === "perfect") return "Perfect";
+  if (tier === "clean") return "Clean";
+  return "Rough";
+}
+
+function considerLoop(found) {
+  if (!pointer || found.type !== "loop") return;
+  pointer.loopStart += found.endOffset;
+  pointer.circled = true;
+  pointer.aiming = false;
+  const scored = scoreLoop(found.pts, prevSample);
+  const lim = radiusLimits();
+  if (scored.accepted && scored.R >= lim.minR && scored.R <= lim.maxR) addCharge(scored);
+}
+
+function throwNow(angle) {
+  if (!charges.length || phase !== "play") return;
+  const koi = isKoi(charges);
+  const spread = aimSpread(charges);
+  const speed = throwSpeed(charges);
+  const pierce = koi ? Infinity : pierceOf(charges);
+  const aimNow = angle + (Math.random() * 2 - 1) * spread;
+  const hand = handPoint();
+  shots.push({
+    x: hand.x,
+    y: hand.y,
+    vx: Math.cos(aimNow) * speed,
+    vy: Math.sin(aimNow) * speed,
+    rot: Math.random() * TAU,
+    pierce,
+    koi,
+    hits: new Set(),
+    life: koi ? 1.6 : 1.15,
+    trail: [],
+  });
+  charges = [];
+  prevSample = null;
+  armed = false;
+  decayLeft = 0;
+  koiWas = false;
+  aim = -Math.PI / 2;
+  throwT = 1;
+  throwAngle = aimNow;
+  if (koi) {
+    addShake(15);
+    announce = { text: "KOI FLAME", sub: "", life: 0.7, max: 0.7 };
+    blip(160, 0.28, "sine", 0.05, 520);
+    blip(740, 0.2, "triangle", 0.03);
+    burst(hand.x, hand.y, "#ff7a45", 18, 240, 0.4);
+  } else {
+    blip(340, 0.1, "triangle", 0.03, 140);
+    burst(hand.x, hand.y, "#e8eef8", 8, 160, 0.25);
+  }
+}
+
+function classifyFlick(points) {
+  if (!points || points.length < 2) return null;
+  const a = points[0];
+  const b = points[points.length - 1];
+  const dt = b.t - a.t;
+  if (dt < 20 || dt > 420) return null;
+  let path = 0;
+  for (let i = 1; i < points.length; i++) path += dist(points[i - 1], points[i]);
+  const chord = dist(a, b);
+  if (path < 36) return null;
+  if (chord / path < 0.68) return null;
+  if (path / dt < 0.42) return null;
+  const turn = computeTurn(points);
+  if (Math.abs(turn.signed) > 0.8 || turn.reverse > 1.05) return null;
+  return Math.atan2(b.y - a.y, b.x - a.x);
+}
+
+function recentStraight(points) {
+  const tail = points.slice(-8);
+  if (tail.length < 3) return true;
+  const t = computeTurn(tail);
+  return Math.abs(t.signed) < 0.42 && t.reverse < 0.28;
+}
+
+function stampTrailFreeze() {
+  const now = performance.now();
+  for (const p of trail) p.freezeAge = now - p.t;
+}
+
+function pointerDown(x, y, t) {
+  unlockAudio();
+  if (hitMute(x, y)) {
+    muted = !muted;
+    return;
+  }
+  if (phase === "title") phase = "play";
+  else if (phase === "over") {
+    if (t - overAt > 450) restart();
+    return;
+  } else if (phase !== "play") return;
+
+  pointer = {
+    x, y, t,
+    points: [{ x, y, t }],
+    loopStart: 0,
+    circled: false,
+    aiming: armed && charges.length > 0,
+  };
+}
+
+function pointerMove(x, y, t) {
+  if (!pointer || phase !== "play") return;
+  const pts = pointer.points;
+  const last = pts[pts.length - 1];
+  if (Math.hypot(x - last.x, y - last.y) < 4) return;
+  const curr = { x, y, t };
+  pts.push(curr);
+  trail.push({ x, y, t, hot: !pointer.circled && !pointer.aiming });
+  if (trail.length > 40) trail.shift();
+  if (pts.length > 520 && pointer.loopStart > 180) {
+    pts.splice(0, pointer.loopStart);
+    pointer.loopStart = 0;
+  }
+
+  const attempt = pts.slice(pointer.loopStart);
+  const lim = radiusLimits();
+  const found = analyzeAttempt(attempt, lim);
+  if (!pointer.circled && Math.abs(found.signed) > 0.75 && found.path > 48 && found.reverse < 0.55) {
+    pointer.circled = true;
+    pointer.aiming = false;
+  }
+  if (found.type === "slide") {
+    let acc = 0;
+    let idx = pts.length - 1;
+    for (let i = pts.length - 1; i > pointer.loopStart; i--) {
+      acc += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+      idx = i - 1;
+      if (acc > 36) break;
+    }
+    pointer.loopStart = idx;
+  } else if (found.type === "reset") {
+    pointer.loopStart = pts.length - 1;
+  } else if (found.type === "loop") {
+    considerLoop(found);
+  }
+
+  if (pointer.aiming && !pointer.circled && pts.length >= 2) {
+    const origin = pts[0];
+    if (dist(origin, curr) > 18) aim = Math.atan2(curr.y - origin.y, curr.x - origin.x);
+  }
+
+  const dt = Math.max(1, t - last.t);
+  const speed = Math.hypot(curr.x - last.x, curr.y - last.y) / dt;
+  const gesture = computeTurn(attempt);
+  if (!pointer.circled && !pointer.aiming && speed > 0.52 && Math.abs(gesture.signed) < 0.6 && recentStraight(pts)) {
+    trySlice(last, curr);
+  }
+}
+
+function pointerUp(t) {
+  if (!pointer) return;
+  const pts = pointer.points;
+  if (pts.length >= 2 && dist(pts[pts.length - 1], pts[pts.length - 2]) < 6) pts.pop();
+  const attempt = pts.slice(pointer.loopStart);
+  const lim = radiusLimits();
+  const found = analyzeAttempt(attempt, { ...lim, finalize: true });
+  if (found.type === "loop") considerLoop(found);
+  const flick = !pointer.circled ? classifyFlick(pts) : null;
+  if (charges.length && flick) throwNow(flick);
+  else if (charges.length) armed = true;
+  pointer = null;
+  if (frozen) stampTrailFreeze();
+}
+
+function hitMute(x, y) {
+  const b = muteBounds();
+  return x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h;
+}
+
+function muteBounds() {
+  return { x: W - safe.right - 54, y: safe.top + 46, w: 44, h: 44 };
+}
+
+function clearWorld() {
+  fruits = []; bombs = []; halves = []; shots = [];
+  particles = []; popups = []; ghosts = []; trail = []; slashes = [];
+  charges = []; prevSample = null; lastCircle = null;
+  armed = false; aim = -Math.PI / 2; decayLeft = 0; koiWas = false;
+  combo = 0; pointer = null; announce = null;
+  shake = 0; lifeFlash = 0; goldFlash = 0; throwT = 0;
+}
+
+function restart() {
+  clearWorld();
+  score = 0; lives = 3; playTime = 0; spawnIn = 0.45; fruitsSinceBomb = 0;
+  phase = "play"; hintAge = 0;
+}
+
+function update(dt) {
+  anim += dt;
+  if (phase === "title" || phase === "over") {
+    shake = Math.max(0, shake - dt * 30);
+    return;
+  }
+  if (goldFlash > 0) goldFlash = Math.max(0, goldFlash - dt * 3.4);
+  if (lifeFlash > 0) lifeFlash = Math.max(0, lifeFlash - dt * 1.8);
+  if (pipPulse > 0) pipPulse = Math.max(0, pipPulse - dt * 2.4);
+  if (throwT > 0) throwT = Math.max(0, throwT - dt * 3.2);
+  shake = Math.max(0, shake - dt * 28);
+  if (announce) {
+    announce.life -= dt;
+    if (announce.life <= 0) announce = null;
+  }
+  for (const g of ghosts) g.life -= dt;
+  ghosts = ghosts.filter((g) => g.life > 0);
+  for (const s of slashes) s.life -= dt;
+  slashes = slashes.filter((s) => s.life > 0);
+  const now = performance.now();
+  while (trail.length && (frozen ? false : now - trail[0].t > 180)) trail.shift();
+
+  if (phase === "ending") {
+    ending -= dt;
+    stepBodies(dt);
+    if (ending <= 0) { phase = "over"; overAt = performance.now(); }
+    return;
+  }
+
+  hintAge += dt;
+  playTime += dt;
+  const circling = pointer && pointer.circled;
+  if (charges.length && !circling) {
+    decayLeft -= dt;
+    if (decayLeft <= 0) {
+      charges.shift();
+      if (!charges.length) {
+        prevSample = null;
+        armed = false;
+        decayLeft = 0;
+        koiWas = false;
+      } else decayLeft = SCORE.hold;
+    }
+  }
+
+  if (!holdSpawns) {
+    spawnIn -= dt;
+    const difficulty = Math.min(1, playTime / 48);
+    const cap = 6;
+    if (spawnIn <= 0 && fruits.length + bombs.length < cap) {
+      spawnIn = lerp(1.05, 0.5, difficulty);
+      launchProduce(false);
+      if (playTime > 18 && Math.random() < difficulty * 0.4 && fruits.length + bombs.length < cap) {
+        launchProduce(false);
+      }
+    }
+  }
+
+  const g = gravity();
+  for (const f of fruits) {
+    f.vy += g * dt;
+    f.x += f.vx * dt;
+    f.y += f.vy * dt;
+    f.rot += f.vr * dt;
+  }
+  for (const b of bombs) {
+    b.vy += g * dt;
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+    b.rot += dt * 0.8;
+    b.fuse += dt * 14;
+  }
+  const missed = [];
+  for (const f of fruits) {
+    if (f.y - f.r > H + 8 && f.vy > 0) missed.push(f);
+  }
+  for (const f of missed) {
+    const idx = fruits.indexOf(f);
+    if (idx >= 0) fruits.splice(idx, 1);
+    loseLife();
+    if (phase !== "play") break;
+  }
+  bombs = bombs.filter((b) => b.y - b.r < H + 40);
+
+  for (const h of halves) {
+    h.vy += g * dt;
+    h.x += h.vx * dt;
+    h.y += h.vy * dt;
+    h.rot += h.vr * dt;
+    h.life -= dt;
+  }
+  halves = halves.filter((h) => h.life > 0 && h.y < H + 80);
+
+  const shotSnap = shots.slice();
+  for (const p of shotSnap) {
+    if (!shots.includes(p)) continue;
+    p.life -= dt;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.rot += dt * (p.koi ? 0 : 16);
+    p.trail.push({ x: p.x, y: p.y });
+    if (p.trail.length > 8) p.trail.shift();
+    if (p.koi && Math.random() < 0.8) {
+      burst(p.x - p.vx * 0.02, p.y - p.vy * 0.02, Math.random() < 0.5 ? "#ff7a45" : "#ffd56a", 1, 60, 0.35);
+    }
+    const fruitSnap = fruits.slice();
+    for (const f of fruitSnap) {
+      if (!shots.includes(p)) break;
+      if (p.hits.has(f.id)) continue;
+      const reach = f.r + (p.koi ? 34 : 15);
+      if (Math.hypot(f.x - p.x, f.y - p.y) < reach) {
+        p.hits.add(f.id);
+        splitFruit(f, p.vx, p.vy, p.koi ? 30 : 18);
+        if (!p.koi) {
+          p.pierce -= 1;
+          if (p.pierce <= 0) {
+            burst(p.x, p.y, "#e8eef8", 10, 200, 0.3);
+            shots.splice(shots.indexOf(p), 1);
+            break;
+          }
+        }
+      }
+    }
+    if (!shots.includes(p)) continue;
+    const bombSnap = bombs.slice();
+    for (const b of bombSnap) {
+      if (!shots.includes(p)) break;
+      const reach = b.r + (p.koi ? 34 : 15);
+      if (Math.hypot(b.x - p.x, b.y - p.y) < reach) {
+        explodeBomb(b, false);
+        if (!p.koi) {
+          p.pierce -= 1;
+          if (p.pierce <= 0) {
+            shots.splice(shots.indexOf(p), 1);
+            break;
+          }
+        }
+      }
+    }
+    if (!shots.includes(p)) continue;
+    if (p.life <= 0 || p.x < -120 || p.x > W + 120 || p.y < -120 || p.y > H + 120) {
+      const i = shots.indexOf(p);
+      if (i >= 0) shots.splice(i, 1);
+    }
+  }
+
+  stepBodies(dt);
+}
+
+function stepBodies(dt) {
+  for (const p of particles) {
+    p.vy += p.g * dt;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.life -= dt;
+  }
+  particles = particles.filter((p) => p.life > 0);
+  for (const p of popups) {
+    p.y -= 28 * dt;
+    p.life -= dt;
+  }
+  popups = popups.filter((p) => p.life > 0);
+}
+
+function roundRect(x, y, w, h, r) {
+  const rr = Math.min(r, w * 0.5, h * 0.5);
+  ctx.beginPath();
+  ctx.moveTo(x + rr, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rr);
+  ctx.arcTo(x + w, y + h, x, y + h, rr);
+  ctx.arcTo(x, y + h, x, y, rr);
+  ctx.arcTo(x, y, x + w, y, rr);
+  ctx.closePath();
+}
+
+function drawSky() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#101628");
+  g.addColorStop(0.42, "#1a2942");
+  g.addColorStop(0.74, "#243348");
+  g.addColorStop(1, "#152033");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+  const moonR = Math.min(W, H) * 0.052;
+  const mx = W * 0.8, my = H * 0.15;
+  ctx.fillStyle = "rgba(243, 239, 226, 0.14)";
+  ctx.beginPath();
+  ctx.arc(mx, my, moonR * 2.4, 0, TAU);
+  ctx.fill();
+  ctx.fillStyle = "#f3efe2";
+  ctx.beginPath();
+  ctx.arc(mx, my, moonR, 0, TAU);
+  ctx.fill();
+  ctx.fillStyle = "rgba(16, 22, 40, 0.18)";
+  ctx.beginPath();
+  ctx.arc(mx - moonR * 0.25, my - moonR * 0.15, moonR * 0.72, 0, TAU);
+  ctx.fill();
+  ctx.fillStyle = "#f7f1e4";
+  for (const s of STARS) {
+    ctx.globalAlpha = 0.35 + (s[0] * 7 % 1) * 0.5;
+    ctx.fillRect(s[0] * W, s[1] * H, 1.6, 1.6);
+  }
+  ctx.globalAlpha = 1;
+  const feet = ninjaFeet().y;
+  ctx.fillStyle = "#121b2e";
+  ctx.beginPath();
+  ctx.moveTo(0, feet - 10);
+  ctx.quadraticCurveTo(W * 0.22, feet - H * 0.08, W * 0.48, feet - 4);
+  ctx.quadraticCurveTo(W * 0.72, feet + H * 0.03, W, feet - 24);
+  ctx.lineTo(W, H);
+  ctx.lineTo(0, H);
+  ctx.fill();
+}
+
+function drawWater() {
+  const y0 = ninjaFeet().y + 18;
+  const g = ctx.createLinearGradient(0, y0 - 10, 0, H);
+  g.addColorStop(0, "rgba(18, 32, 52, 0)");
+  g.addColorStop(1, "rgba(6, 10, 20, 0.55)");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, y0 - 10, W, H - y0 + 20);
+  ctx.lineWidth = 1.4;
+  for (let k = 0; k < 3; k++) {
+    ctx.strokeStyle = "rgba(190, 214, 230, " + (0.16 - k * 0.03) + ")";
+    ctx.beginPath();
+    const base = y0 + 16 + k * 14;
+    for (let x = 0; x <= W; x += 10) {
+      const yy = base + Math.sin(x * 0.02 + anim * 1.3 + k * 1.4) * 2.6;
+      if (x === 0) ctx.moveTo(x, yy);
+      else ctx.lineTo(x, yy);
+    }
+    ctx.stroke();
+  }
+}
+
+function drawDock() {
+  const y = ninjaFeet().y + 4;
+  const x = W * 0.5 - 78;
+  ctx.fillStyle = "#4a3428";
+  roundRect(x, y, 156, 12, 3);
+  ctx.fill();
+  ctx.fillStyle = "#2e2118";
+  ctx.fillRect(x, y + 12, 156, 5);
+  ctx.strokeStyle = "rgba(0,0,0,0.28)";
+  ctx.lineWidth = 1;
+  for (let i = 0; i < 5; i++) {
+    ctx.beginPath();
+    ctx.moveTo(x + 18 + i * 26, y + 1);
+    ctx.lineTo(x + 18 + i * 26, y + 11);
+    ctx.stroke();
+  }
+}
+
+function drawProduce(kind, r) {
+  const k = KINDS[kind];
+  const oval = k.oval || 1;
+  const rx = r * oval;
+  const ry = r / oval;
+  const g = ctx.createRadialGradient(-r * 0.32, -r * 0.38, r * 0.08, 0, 0, r * 1.05);
+  g.addColorStop(0, k.fill[0]);
+  g.addColorStop(1, k.fill[1]);
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.ellipse(0, 0, rx, ry, 0, 0, TAU);
+  ctx.fill();
+  if (k.stripes) {
+    ctx.strokeStyle = "rgba(20, 92, 40, 0.4)";
+    ctx.lineWidth = 2.5;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(-r * 0.42, -r * 0.62);
+    ctx.quadraticCurveTo(-r * 0.55, 0, -r * 0.2, r * 0.78);
+    ctx.moveTo(-r * 0.02, -r * 0.9);
+    ctx.quadraticCurveTo(r * 0.16, 0, -r * 0.02, r * 0.9);
+    ctx.moveTo(r * 0.38, -r * 0.58);
+    ctx.quadraticCurveTo(r * 0.12, 0, r * 0.36, r * 0.74);
+    ctx.stroke();
+  }
+  ctx.fillStyle = "rgba(255,255,255,0.32)";
+  ctx.beginPath();
+  ctx.ellipse(-rx * 0.28, -ry * 0.34, rx * 0.24, ry * 0.14, -0.7, 0, TAU);
+  ctx.fill();
+  if (k.dimple) {
+    ctx.fillStyle = "rgba(160, 60, 10, 0.35)";
+    ctx.beginPath();
+    ctx.arc(0, -ry * 0.72, r * 0.12, 0, TAU);
+    ctx.fill();
+  }
+  if (k.leaf) {
+    ctx.fillStyle = k.stem || "#6a3a28";
+    ctx.fillRect(-1.4, -ry - 7, 2.6, 8);
+    ctx.fillStyle = k.leaf;
+    ctx.beginPath();
+    ctx.ellipse(7, -ry - 4, 8, 3.4, -0.6, 0, TAU);
+    ctx.fill();
+  }
+}
+
+function drawFruitBody(f) {
+  ctx.save();
+  ctx.translate(f.x, f.y);
+  ctx.rotate(f.rot);
+  drawProduce(f.kind, f.r);
+  ctx.restore();
+}
+
+function drawHalf(h) {
+  ctx.save();
+  ctx.translate(h.x, h.y);
+  ctx.rotate(h.rot);
+  ctx.beginPath();
+  ctx.arc(0, 0, h.r * 1.15, h.cut0, h.cut0 + Math.PI);
+  ctx.closePath();
+  ctx.clip();
+  ctx.globalAlpha = clamp(h.life / 0.3, 0, 1);
+  drawProduce(h.kind, h.r);
+  ctx.restore();
+  ctx.save();
+  ctx.translate(h.x, h.y);
+  ctx.rotate(h.rot);
+  ctx.globalAlpha = clamp(h.life / 0.3, 0, 1);
+  ctx.strokeStyle = "rgba(255, 248, 236, 0.85)";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(Math.cos(h.cut0) * h.r, Math.sin(h.cut0) * h.r);
+  ctx.lineTo(Math.cos(h.cut0 + Math.PI) * h.r, Math.sin(h.cut0 + Math.PI) * h.r);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawBomb(b) {
+  ctx.save();
+  ctx.translate(b.x, b.y);
+  const g = ctx.createRadialGradient(-8, -10, 4, 0, 0, b.r);
+  g.addColorStop(0, "#4a4450");
+  g.addColorStop(1, "#1a161c");
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.arc(0, 0, b.r, 0, TAU);
+  ctx.fill();
+  ctx.strokeStyle = "#2a242c";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(0, 0, b.r - 1, 0, TAU);
+  ctx.stroke();
+  ctx.strokeStyle = "#c9a24a";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(6, -b.r + 4);
+  ctx.quadraticCurveTo(18, -b.r - 8, 16, -b.r - 16);
+  ctx.stroke();
+  const sx = 16 + Math.cos(b.fuse) * 2;
+  const sy = -b.r - 16 + Math.sin(b.fuse) * 2;
+  ctx.fillStyle = "#ffd56a";
+  ctx.beginPath();
+  ctx.arc(sx, sy, 3.2, 0, TAU);
+  ctx.fill();
+  ctx.fillStyle = "rgba(255,255,255,0.18)";
+  ctx.beginPath();
+  ctx.ellipse(-8, -8, 6, 3.5, -0.8, 0, TAU);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawShuriken(x, y, rot, s, alpha) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(rot);
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = "#e7eef8";
+  ctx.beginPath();
+  for (let i = 0; i < 4; i++) {
+    const a = i * Math.PI / 2;
+    ctx.lineTo(Math.cos(a) * s, Math.sin(a) * s);
+    ctx.lineTo(Math.cos(a + 0.42) * s * 0.28, Math.sin(a + 0.42) * s * 0.28);
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = "#d64545";
+  ctx.beginPath();
+  ctx.arc(0, 0, s * 0.16, 0, TAU);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawKoi(x, y, angle, scale, t) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(angle);
+  ctx.scale(scale, scale);
+  const wag = Math.sin(t * 16) * 0.18;
+  ctx.save();
+  ctx.rotate(wag);
+  ctx.fillStyle = "#ff5a32";
+  ctx.beginPath();
+  ctx.moveTo(-26, 0);
+  ctx.quadraticCurveTo(-48, -18, -60, -8);
+  ctx.quadraticCurveTo(-46, 0, -60, 10);
+  ctx.quadraticCurveTo(-48, 18, -26, 0);
+  ctx.fill();
+  ctx.restore();
+  const g = ctx.createLinearGradient(-24, 0, 32, 0);
+  g.addColorStop(0, "#ff7a3c");
+  g.addColorStop(0.45, "#fff1e2");
+  g.addColorStop(1, "#ff4e3a");
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.ellipse(6, 0, 34, 15, 0, 0, TAU);
+  ctx.fill();
+  ctx.fillStyle = "#e23b3b";
+  ctx.beginPath();
+  ctx.ellipse(10, -1, 8, 5.5, 0.4, 0, TAU);
+  ctx.fill();
+  ctx.fillStyle = "#ffd0b0";
+  ctx.beginPath();
+  ctx.ellipse(-4, 8, 8, 3.2, 0.4, 0, TAU);
+  ctx.fill();
+  ctx.fillStyle = "#1b1f33";
+  ctx.beginPath();
+  ctx.arc(26, -3, 2.3, 0, TAU);
+  ctx.fill();
+  ctx.fillStyle = "#fff";
+  ctx.beginPath();
+  ctx.arc(26.7, -3.4, 0.7, 0, TAU);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawLantern() {
+  const feet = ninjaFeet();
+  const glow = ctx.createRadialGradient(feet.x, feet.y - 70, 12, feet.x, feet.y - 48, 190);
+  glow.addColorStop(0, "rgba(255, 164, 86, 0.2)");
+  glow.addColorStop(1, "rgba(255, 164, 86, 0)");
+  ctx.fillStyle = glow;
+  ctx.beginPath();
+  ctx.arc(feet.x, feet.y - 60, 190, 0, TAU);
+  ctx.fill();
+}
+
+function drawNinja() {
+  const feet = ninjaFeet();
+  const bob = Math.sin(anim * 2.2) * 1.5;
+  const x = feet.x;
+  const y = feet.y + bob;
+  const koi = isKoi(charges);
+  if (charges.length) {
+    ctx.save();
+    ctx.translate(x, y - 78);
+    const pulse = 0.35 + Math.sin(anim * 5) * 0.1 + pipPulse * 0.15;
+    ctx.strokeStyle = koi ? "rgba(255, 122, 60, " + pulse + ")" : "rgba(231, 195, 106, " + (pulse * 0.7) + ")";
+    ctx.lineWidth = koi ? 3 : 2;
+    ctx.beginPath();
+    ctx.arc(0, 0, 46 + Math.sin(anim * 4) * 2, 0, TAU);
+    ctx.stroke();
+    if (koi) {
+      ctx.strokeStyle = "rgba(255, 80, 40, 0.35)";
+      ctx.beginPath();
+      ctx.arc(0, 0, 58, 0, TAU);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+  ctx.fillStyle = "rgba(0,0,0,0.28)";
+  ctx.beginPath();
+  ctx.ellipse(x, feet.y + 2, 26, 6, 0, 0, TAU);
+  ctx.fill();
+
+  const arm = throwT > 0 ? (1 - throwT) : 0;
+  ctx.strokeStyle = "#1c2436";
+  ctx.lineWidth = 7;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  if (arm > 0) {
+    const reach = 26 + arm * 18;
+    ctx.moveTo(x + 8, y - 70);
+    ctx.lineTo(x + 8 + Math.cos(throwAngle) * reach, y - 70 + Math.sin(throwAngle) * reach);
+  } else {
+    ctx.moveTo(x + 10, y - 68);
+    ctx.lineTo(x + 22, y - 50);
+  }
+  ctx.stroke();
+
+  ctx.fillStyle = "#1c2436";
+  roundRect(x - 17, y - 86, 34, 50, 12);
+  ctx.fill();
+  ctx.fillStyle = "#d64545";
+  ctx.fillRect(x - 17, y - 58, 34, 6);
+  ctx.fillStyle = "#f3efe4";
+  ctx.fillRect(x - 4, y - 70, 8, 16);
+
+  ctx.fillStyle = "#1c2436";
+  ctx.beginPath();
+  ctx.arc(x, y - 104, 16, 0, TAU);
+  ctx.fill();
+  ctx.fillStyle = "#f3efe4";
+  roundRect(x - 12, y - 108, 24, 6, 2);
+  ctx.fill();
+  ctx.fillStyle = "#1c2436";
+  ctx.fillRect(x - 8, y - 107, 5, 3.2);
+  ctx.fillRect(x + 3, y - 107, 5, 3.2);
+  ctx.fillStyle = "#e24b3a";
+  ctx.fillRect(x - 17, y - 120, 34, 6);
+  ctx.strokeStyle = "#e24b3a";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  const wave = Math.sin(anim * 3.2) * 5;
+  ctx.moveTo(x + 16, y - 117);
+  ctx.quadraticCurveTo(x + 30, y - 122 + wave, x + 42, y - 108 + wave);
+  ctx.stroke();
+
+  if (charges.length && throwT <= 0) {
+    drawShuriken(x + 24, y - 52, anim * 6, koi ? 11 : 8, 1);
+  }
+}
+
+function drawPreview() {
+  if (!charges.length || (phase !== "play" && phase !== "ending")) return;
+  const koi = isKoi(charges);
+  const len = previewLength(charges);
+  const spread = aimSpread(charges);
+  const o = handPoint();
+  ctx.save();
+  ctx.translate(o.x, o.y);
+  ctx.rotate(aim);
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.arc(0, 0, len, -spread, spread);
+  ctx.closePath();
+  ctx.fillStyle = koi ? "rgba(255, 110, 50, 0.16)" : "rgba(231, 195, 106, 0.13)";
+  ctx.fill();
+  ctx.setLineDash([7, 7]);
+  ctx.lineWidth = koi ? 3 : 2;
+  ctx.strokeStyle = koi ? "rgba(255, 150, 80, 0.9)" : "rgba(243, 226, 170, 0.85)";
+  ctx.beginPath();
+  ctx.moveTo(12, 0);
+  ctx.lineTo(len, 0);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = koi ? "#ffb089" : "#f3e2aa";
+  ctx.font = "12px " + FONT;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(koi ? "KOI" : "×" + pierceOf(charges), len + 8, 0);
+  ctx.restore();
+}
+
+function drawTrail() {
+  if (trail.length < 2) return;
+  const now = performance.now();
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  for (let i = 1; i < trail.length; i++) {
+    const p = trail[i];
+    const age = frozen && p.freezeAge != null ? p.freezeAge : now - p.t;
+    const a = 1 - age / 170;
+    if (a <= 0) continue;
+    const hot = p.hot !== false;
+    ctx.strokeStyle = hot ? "rgba(255, 196, 150, " + (0.35 * a) + ")" : "rgba(130, 190, 255, " + (0.28 * a) + ")";
+    ctx.lineWidth = (hot ? 12 : 8) * a;
+    ctx.beginPath();
+    ctx.moveTo(trail[i - 1].x, trail[i - 1].y);
+    ctx.lineTo(p.x, p.y);
+    ctx.stroke();
+    ctx.strokeStyle = hot ? "rgba(255,255,255," + (0.92 * a) + ")" : "rgba(210, 230, 255, " + (0.7 * a) + ")";
+    ctx.lineWidth = (hot ? 3.2 : 2.2) * a;
+    ctx.beginPath();
+    ctx.moveTo(trail[i - 1].x, trail[i - 1].y);
+    ctx.lineTo(p.x, p.y);
+    ctx.stroke();
+  }
+}
+
+function drawShadows() {
+  const ground = ninjaFeet().y + 6;
+  ctx.fillStyle = "rgba(0,0,0,0.18)";
+  for (const f of fruits) {
+    const lift = clamp((ground - f.y) / (H * 0.65), 0, 1);
+    const sr = f.r * (0.28 + 0.55 * (1 - lift));
+    ctx.globalAlpha = 0.22 * (1 - lift * 0.35);
+    ctx.beginPath();
+    ctx.ellipse(f.x, ground, sr, sr * 0.32, 0, 0, TAU);
+    ctx.fill();
+  }
+  for (const b of bombs) {
+    ctx.globalAlpha = 0.2;
+    ctx.beginPath();
+    ctx.ellipse(b.x, ground, b.r * 0.55, b.r * 0.2, 0, 0, TAU);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawHUD() {
+  const top = safe.top + 18;
+  ctx.textBaseline = "top";
+  ctx.textAlign = "left";
+  ctx.fillStyle = "#f7f1e4";
+  ctx.font = "600 28px " + FONT;
+  ctx.fillText(String(score), safe.left + 18, top);
+  ctx.font = "12px " + FONT;
+  ctx.fillStyle = "rgba(247,241,228,0.62)";
+  ctx.fillText("SCORE", safe.left + 18, top + 32);
+
+  const heart = 16;
+  for (let i = 0; i < 3; i++) {
+    const x = W - safe.right - 22 - (2 - i) * 22;
+    const y = top + 8;
+    ctx.fillStyle = i < lives ? "#e24b3a" : "rgba(247,241,228,0.18)";
+    ctx.beginPath();
+    ctx.moveTo(x, y + 4);
+    ctx.bezierCurveTo(x, y, x - heart * 0.55, y, x - heart * 0.55, y + 5);
+    ctx.bezierCurveTo(x - heart * 0.55, y + 11, x, y + 14, x, y + 18);
+    ctx.bezierCurveTo(x, y + 14, x + heart * 0.55, y + 11, x + heart * 0.55, y + 5);
+    ctx.bezierCurveTo(x + heart * 0.55, y, x, y, x, y + 4);
+    ctx.fill();
+  }
+
+  const mb = muteBounds();
+  ctx.strokeStyle = "rgba(247,241,228,0.45)";
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.arc(mb.x + 18, mb.y + 16, 12, 0, TAU);
+  ctx.stroke();
+  ctx.fillStyle = muted ? "rgba(247,241,228,0.35)" : "#f7f1e4";
+  ctx.beginPath();
+  ctx.moveTo(mb.x + 12, mb.y + 12);
+  ctx.lineTo(mb.x + 16, mb.y + 12);
+  ctx.lineTo(mb.x + 21, mb.y + 8);
+  ctx.lineTo(mb.x + 21, mb.y + 24);
+  ctx.lineTo(mb.x + 16, mb.y + 20);
+  ctx.lineTo(mb.x + 12, mb.y + 20);
+  ctx.closePath();
+  ctx.fill();
+  if (muted) {
+    ctx.strokeStyle = "#e24b3a";
+    ctx.beginPath();
+    ctx.moveTo(mb.x + 11, mb.y + 10);
+    ctx.lineTo(mb.x + 25, mb.y + 24);
+    ctx.stroke();
+  }
+
+  const pipY = top + 58;
+  let px = safe.left + 22;
+  const koi = isKoi(charges);
+  for (let i = 0; i < 3; i++) {
+    const c = charges[i];
+    ctx.beginPath();
+    ctx.arc(px, pipY, 8, 0, TAU);
+    if (c) {
+      ctx.fillStyle = TIER_COLOR[c.tier];
+      ctx.fill();
+      if (i === charges.length - 1 && pipPulse > 0) {
+        ctx.strokeStyle = "rgba(255,255,255," + pipPulse + ")";
+        ctx.lineWidth = 3;
+        ctx.stroke();
+      }
+    } else {
+      ctx.strokeStyle = "rgba(247,241,228,0.35)";
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+    px += 24;
+  }
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.font = "14px " + FONT;
+  if (lastCircle) {
+    ctx.fillStyle = TIER_COLOR[lastCircle.tier];
+    ctx.fillText(lastCircle.score + "%  " + labelTier(lastCircle.tier), safe.left + 92, pipY);
+  } else {
+    ctx.fillStyle = "rgba(247,241,228,0.45)";
+    ctx.fillText("Draw a circle", safe.left + 92, pipY);
+  }
+
+  const barW = 86;
+  const barX = safe.left + 14;
+  const barY = pipY + 16;
+  ctx.fillStyle = "rgba(247,241,228,0.12)";
+  roundRect(barX, barY, barW, 4, 2);
+  ctx.fill();
+  if (charges.length) {
+    const frac = clamp(decayLeft / SCORE.hold, 0, 1);
+    ctx.fillStyle = koi ? "#ff7a45" : "#e7c36a";
+    roundRect(barX, barY, Math.max(4, barW * frac), 4, 2);
+    ctx.fill();
+  }
+
+  if (koi && phase === "play") {
+    ctx.font = "700 12px " + FONT;
+    ctx.fillStyle = "#ffb089";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    ctx.fillText("KOI FLAME", safe.left + 18, barY + 10);
+  }
+
+  ctx.textAlign = "right";
+  ctx.textBaseline = "bottom";
+  ctx.font = "11px " + FONT;
+  ctx.fillStyle = "rgba(247,241,228,0.38)";
+  ctx.fillText("KoiFlame", W - safe.right - 14, H - safe.bottom - 10);
+
+  if (phase === "play") {
+    let lines = [];
+    if (isKoi(charges) && armed) lines = ["Koi Flame — flick to release"];
+    else if (armed) lines = ["Flick to throw"];
+    else if (charges.length && pointer) lines = ["Lift, then flick"];
+    else if (hintAge < 8 && !charges.length) lines = ["Swipe to slice", "Circle, lift, flick to throw"];
+    if (lines.length) {
+      ctx.textAlign = "center";
+      ctx.textBaseline = "bottom";
+      ctx.font = "14px " + FONT;
+      ctx.fillStyle = armed || isKoi(charges) ? "rgba(255, 213, 106, 0.92)" : "rgba(247,241,228,0.78)";
+      const base = ninjaFeet().y - 148;
+      lines.forEach((line, i) => ctx.fillText(line, W * 0.5, base + i * 18));
+    }
+  }
+}
+
+function drawAnnounce() {
+  if (!announce) return;
+  const a = clamp(announce.life / 0.25, 0, 1) * clamp((announce.max - announce.life) / 0.08 + 0.4, 0, 1);
+  ctx.save();
+  ctx.globalAlpha = a;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = "700 42px " + DISPLAY;
+  ctx.fillStyle = "#ffd9b0";
+  ctx.fillText(announce.text, W * 0.5, H * 0.38);
+  if (announce.sub) {
+    ctx.font = "16px " + FONT;
+    ctx.fillStyle = "#f7f1e4";
+    ctx.fillText(announce.sub, W * 0.5, H * 0.38 + 36);
+  }
+  ctx.restore();
+}
+
+function drawOverlay(title, lines, foot) {
+  ctx.fillStyle = "rgba(8, 10, 18, 0.46)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  const headY = ninjaFeet().y - 118;
+  let y = headY - 52;
+  ctx.font = "15px " + FONT;
+  ctx.fillStyle = "#ffd56a";
+  ctx.globalAlpha = 0.55 + Math.sin(anim * 3) * 0.35;
+  ctx.fillText(foot, W * 0.5, y);
+  ctx.globalAlpha = 1;
+  y -= 32;
+  ctx.font = "16px " + FONT;
+  ctx.fillStyle = "rgba(247,241,228,0.9)";
+  for (let i = lines.length - 1; i >= 0; i--) {
+    ctx.fillText(lines[i], W * 0.5, y);
+    y -= 26;
+  }
+  y -= 8;
+  if (best > 0 && phase === "title") {
+    ctx.font = "13px " + FONT;
+    ctx.fillStyle = "rgba(247,241,228,0.55)";
+    ctx.fillText("Best " + best, W * 0.5, y);
+    y -= 22;
+  }
+  ctx.font = "13px " + FONT;
+  ctx.fillStyle = "#e7c36a";
+  ctx.fillText("KOIFLAME", W * 0.5, y);
+  y -= 30;
+  ctx.fillStyle = "#f7f1e4";
+  ctx.font = "700 " + Math.round(clamp(W * 0.09, 32, 52)) + "px " + DISPLAY;
+  ctx.fillText(title, W * 0.5, y);
+  drawKoi(W * 0.5, y - 72, -0.15, Math.min(1.05, W / 440), anim);
+}
+
+function draw() {
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  ctx.save();
+  if (shake > 0.2) {
+    ctx.translate((Math.random() - 0.5) * shake * 2, (Math.random() - 0.5) * shake * 2);
+  }
+  drawSky();
+  drawWater();
+  drawDock();
+  drawShadows();
+  for (const f of fruits) drawFruitBody(f);
+  for (const b of bombs) drawBomb(b);
+  for (const h of halves) drawHalf(h);
+  for (const s of slashes) {
+    ctx.save();
+    ctx.translate(s.x, s.y);
+    ctx.rotate(s.ang);
+    ctx.globalAlpha = s.life / 0.09;
+    ctx.strokeStyle = "#fff";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(-s.r, 0);
+    ctx.lineTo(s.r, 0);
+    ctx.stroke();
+    ctx.restore();
+  }
+  for (const p of shots) {
+    if (p.koi) {
+      for (let i = 0; i < p.trail.length; i++) {
+        const tr = p.trail[i];
+        ctx.fillStyle = "rgba(255, 122, 60, " + (i / p.trail.length) * 0.35 + ")";
+        ctx.beginPath();
+        ctx.arc(tr.x, tr.y, 10, 0, TAU);
+        ctx.fill();
+      }
+      const ang = Math.atan2(p.vy, p.vx);
+      drawKoi(p.x, p.y, ang, 1.15, anim);
+    } else {
+      for (let i = 0; i < p.trail.length; i += 2) {
+        const tr = p.trail[i];
+        drawShuriken(tr.x, tr.y, p.rot - i, 8, 0.18);
+      }
+      drawShuriken(p.x, p.y, p.rot, 13, 1);
+    }
+  }
+  for (const p of particles) {
+    ctx.globalAlpha = clamp(p.life / p.max, 0, 1);
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size, 0, TAU);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  drawLantern();
+  drawNinja();
+  drawPreview();
+  drawTrail();
+  for (const g of ghosts) {
+    const a = clamp(g.life / g.max, 0, 1);
+    const grow = 1 + (1 - a) * 0.16;
+    ctx.strokeStyle = hexAlpha(TIER_COLOR[g.tier], a);
+    ctx.lineWidth = g.tier === "perfect" ? 4 : 2.4;
+    ctx.beginPath();
+    ctx.arc(g.x, g.y, g.r * grow, 0, TAU);
+    ctx.stroke();
+  }
+  for (const p of popups) {
+    ctx.globalAlpha = clamp(p.life / 0.2, 0, 1);
+    ctx.fillStyle = p.color;
+    ctx.font = "700 16px " + FONT;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(p.text, p.x, p.y);
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+
+  if (goldFlash > 0) {
+    ctx.fillStyle = "rgba(255, 214, 120, " + (goldFlash * 0.22) + ")";
+    ctx.fillRect(0, 0, W, H);
+  }
+  if (lifeFlash > 0) {
+    ctx.fillStyle = "rgba(160, 24, 24, " + (lifeFlash * 0.28) + ")";
+    ctx.fillRect(0, 0, W, H);
+  }
+  const vg = ctx.createRadialGradient(W * 0.5, H * 0.45, H * 0.2, W * 0.5, H * 0.5, H * 0.78);
+  vg.addColorStop(0, "rgba(0,0,0,0)");
+  vg.addColorStop(1, "rgba(0,0,0,0.28)");
+  ctx.fillStyle = vg;
+  ctx.fillRect(0, 0, W, H);
+
+  if (phase !== "title") drawHUD();
+  drawAnnounce();
+  if (phase === "title") {
+    drawOverlay("Chi Circle", [
+      "Swipe fruit. Leave the bombs.",
+      "Draw circles to stack a charge.",
+      "Lift, then flick the throw.",
+    ], "Tap to begin");
+  } else if (phase === "over") {
+    drawOverlay("Still water", [
+      "Score " + score,
+      "Best " + best,
+    ], "Tap to try again");
+  }
+}
+
+function hexAlpha(hex, a) {
+  const n = parseInt(hex.slice(1), 16);
+  const r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+  return "rgba(" + r + "," + g + "," + b + "," + a + ")";
+}
+
+let lastTs = performance.now();
+function frame(ts) {
+  const dt = Math.min(0.033, (ts - lastTs) / 1000);
+  lastTs = ts;
+  if (!frozen) update(dt);
+  else anim += 0; /* staged shots stay put */
+  draw();
+  requestAnimationFrame(frame);
+}
+
+function localPoint(e) {
+  const r = canvas.getBoundingClientRect();
+  return { x: e.clientX - r.left, y: e.clientY - r.top, t: performance.now() };
+}
+
+canvas.addEventListener("pointerdown", (e) => {
+  if (e.button !== undefined && e.button !== 0) return;
+  if (activeId !== null) return;
+  activeId = e.pointerId;
+  try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* iOS may refuse */ }
+  e.preventDefault();
+  const p = localPoint(e);
+  pointerDown(p.x, p.y, p.t);
+}, { passive: false });
+
+canvas.addEventListener("pointermove", (e) => {
+  if (e.pointerId !== activeId) return;
+  e.preventDefault();
+  const p = localPoint(e);
+  pointerMove(p.x, p.y, p.t);
+}, { passive: false });
+
+function endPointer(e) {
+  if (e.pointerId !== activeId) return;
+  activeId = null;
+  e.preventDefault();
+  pointerUp(performance.now());
+}
+canvas.addEventListener("pointerup", endPointer, { passive: false });
+canvas.addEventListener("pointercancel", endPointer, { passive: false });
+canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+document.addEventListener("touchstart", (e) => {
+  if (e.touches.length > 1) e.preventDefault();
+}, { passive: false });
+document.addEventListener("touchmove", (e) => e.preventDefault(), { passive: false });
+["gesturestart", "gesturechange", "gestureend"].forEach((name) => {
+  document.addEventListener(name, (e) => e.preventDefault(), { passive: false });
+});
+
+window.addEventListener("resize", resize);
+window.addEventListener("orientationchange", resize);
+if (window.visualViewport) {
+  window.visualViewport.addEventListener("resize", resize);
+  window.visualViewport.addEventListener("scroll", resize);
+}
+
+function circlePoints(cx, cy, r, n, t0, dt, extra, noise) {
+  const pts = [];
+  const total = n + (extra || 0);
+  for (let i = 0; i <= total; i++) {
+    const a = -Math.PI / 2 + (i / n) * TAU;
+    const j = noise ? (noise * ((i * 17 % 7) - 3) / 3) : 0;
+    pts.push({
+      x: cx + Math.cos(a) * (r + j),
+      y: cy + Math.sin(a) * (r + j),
+      t: t0 + i * dt,
+    });
+  }
+  return pts;
+}
+
+function feed(points) {
+  pointerDown(points[0].x, points[0].y, points[0].t);
+  for (let i = 1; i < points.length; i++) pointerMove(points[i].x, points[i].y, points[i].t);
+  pointerUp(points[points.length - 1].t + 16);
+}
+
+function fingerCircle(cx, cy, r, wobble, jit, extra, t0) {
+  const n = 46;
+  const pts = [];
+  let t = t0;
+  const total = n + extra;
+  for (let i = 0; i <= total; i++) {
+    const a = -Math.PI / 2 + (i / n) * TAU;
+    const rr = r + Math.sin(a * 3) * wobble + Math.sin(i * 1.7) * wobble * 0.4;
+    t += 16 * (1 + Math.sin(i * 0.85) * jit);
+    pts.push({ x: cx + Math.cos(a) * rr, y: cy + Math.sin(a) * rr, t });
+  }
+  return pts;
+}
+
+function pipelineScore(pts, prev) {
+  const found = analyzeAttempt(pts, { ...radiusLimits(), finalize: true });
+  if (found.type !== "loop") {
+    return {
+      accepted: false, type: found.type, score: 0, consistency: 0, roundness: 0, closure: 0, R: 0, V: 0,
+      signed: found.signed, reverse: found.reverse, path: found.path,
+    };
+  }
+  const scored = scoreLoop(found.pts, prev || null);
+  scored.type = "loop";
+  return scored;
+}
+
+function fmtScore(s) {
+  return "score " + s.score
+    + " round " + (s.roundness || 0).toFixed(2)
+    + " close " + (s.closure || 0).toFixed(2)
+    + " cons " + (s.consistency || 0).toFixed(2)
+    + (s.type && s.type !== "loop" ? " type " + s.type + " turn " + (s.signed || 0).toFixed(2) + " rev " + (s.reverse || 0).toFixed(2) : "");
+}
+
+function runSelfTests() {
+  const lines = [];
+  let fails = 0;
+  function check(name, cond, extra) {
+    if (!cond) fails += 1;
+    lines.push((cond ? "PASS" : "FAIL") + "  " + name + (extra ? "  —  " + extra : ""));
+  }
+  const perfectPts = circlePoints(200, 320, 80, 48, 0, 16, 6, 0);
+  const perfect = pipelineScore(perfectPts, null);
+  check("perfect circle scores >= 97", perfect.accepted && perfect.score >= 97, fmtScore(perfect));
+
+  const noisy = pipelineScore(circlePoints(200, 320, 80, 36, 0, 18, 5, 5), null);
+  check("lightly noisy circle can be Perfect", noisy.accepted && noisy.score >= 85, fmtScore(noisy));
+
+  const ellipse = [];
+  for (let i = 0; i <= 48; i++) {
+    const a = (i / 48) * TAU;
+    ellipse.push({ x: 200 + Math.cos(a) * 100, y: 320 + Math.sin(a) * 62, t: i * 16 });
+  }
+  const ell = scoreLoop(ellipse, null);
+  check("closed ellipse scores below a true circle", ell.accepted && ell.score <= perfect.score - 12 && ell.score < 85, fmtScore(ell));
+
+  const careful = pipelineScore(fingerCircle(200, 340, 76, 3.2, 0.18, 5, 0), null);
+  const casual = pipelineScore(fingerCircle(200, 340, 76, 11, 0.38, 5, 0), null);
+  const rough = pipelineScore(fingerCircle(200, 340, 74, 16, 0.45, 5, 0), null);
+  check("careful finger circle can be Perfect", careful.accepted && careful.score >= 85, fmtScore(careful));
+  check("scores fall as the circle gets less round", careful.score > casual.score + 4 && casual.score > rough.score, "careful " + careful.score + " casual " + casual.score + " rough " + rough.score);
+  check("a wobbly loop still counts and stays below Perfect", rough.accepted && rough.score < 85, fmtScore(rough));
+
+  const sloppy = circlePoints(200, 320, 70, 28, 0, 22, 4, 16);
+  sloppy[sloppy.length - 1].x += 30;
+  sloppy[sloppy.length - 1].y += 20;
+  const sl = scoreLoop(sloppy, null);
+  check("sloppy loop is Rough or rejected", !sl.accepted || sl.score < 60, fmtScore(sl));
+
+  const lim = radiusLimits();
+  const semi = circlePoints(180, 300, 70, 24, 0, 16, 0, 0).slice(0, 14);
+  const semiFound = analyzeAttempt(semi, { ...lim, finalize: true });
+  check("semicircle is not a charge", semiFound.type !== "loop", semiFound.type);
+
+  const line = [];
+  for (let i = 0; i < 16; i++) line.push({ x: 40 + i * 18, y: 200 + i * 2, t: i * 12 });
+  check("straight swipe is not a circle", analyzeAttempt(line, { ...lim, finalize: true }).type !== "loop");
+
+  const eight = [];
+  for (let i = 0; i <= 72; i++) {
+    const a = (i / 64) * TAU;
+    eight.push({ x: 200 + Math.sin(a) * 90, y: 320 + Math.sin(a) * Math.cos(a) * 90, t: i * 16 });
+  }
+  check("a figure-eight is not a circle", analyzeAttempt(eight, { ...lim, finalize: true }).type !== "loop");
+
+  const prev = { R: perfect.R, V: perfect.V };
+  const second = scoreLoop(perfectPts.map((p) => ({ x: p.x, y: p.y, t: p.t + 20 })), prev);
+  check("matching second circle stays consistent", second.consistency >= 0.8, "cons " + second.consistency.toFixed(2));
+
+  const bigger = circlePoints(200, 320, perfect.R * 1.75, 48, 0, 16, 6, 0);
+  const mismatch = scoreLoop(bigger, prev);
+  check("different radius loses consistency", mismatch.consistency < 0.6, "cons " + mismatch.consistency.toFixed(2));
+
+  phase = "play";
+  holdSpawns = true;
+  clearWorld();
+  phase = "play";
+  spawnFruit("apple", 200, 420, 0, 0);
+  fruits[0].r = 34;
+  const before = fruits.length;
+  const swipe = [];
+  for (let i = 0; i <= 8; i++) swipe.push({ x: 120 + i * 20, y: 500 - i * 20, t: 5000 + i * 8 });
+  feed(swipe);
+  check("swipe slices a fruit", fruits.length === before - 1, "fruits " + fruits.length + " score " + score);
+
+  clearWorld();
+  phase = "play";
+  feed(circlePoints(160, 520, 72, 48, 8000, 16, 6, 0));
+  check("one circle stacks a charge", charges.length === 1, "n " + charges.length + " last " + (lastCircle && lastCircle.score));
+
+  clearWorld();
+  phase = "play";
+  feed(circlePoints(180, 420, 70, 36, 30000, 16, 36 * 2 + 10, 0));
+  check("one stroke of three loops stacks three charges", charges.length === 3, charges.map((c) => c.score).join(","));
+  check("three perfect loops arm Koi Flame", isKoi(charges), charges.map((c) => c.tier + ":" + c.score).join(", "));
+
+  clearWorld();
+  phase = "play";
+  feed(circlePoints(150, 480, 68, 40, 10000, 14, 5, 0));
+  feed(circlePoints(150, 480, 68, 40, 12000, 14, 5, 0));
+  feed(circlePoints(150, 480, 68, 40, 14000, 14, 5, 0));
+  check("separate circles also arm Koi Flame", isKoi(charges), charges.map((c) => c.tier + ":" + c.score).join(", "));
+
+  const saved = charges.map((c) => ({ score: c.score, tier: c.tier, R: c.R, V: c.V }));
+  const flick = [];
+  for (let i = 0; i <= 6; i++) flick.push({ x: 180, y: 640 - i * 16, t: 18000 + i * 10 });
+  feed(flick);
+  check("flick throws and spends charges", shots.length === 1 && charges.length === 0 && shots[0].koi, "shots " + shots.length);
+
+  shots = [];
+  charges = saved.map((c) => ({ ...c }));
+  const beforeDecay = charges.length;
+  prevSample = { R: 68, V: 0.3 };
+  decayLeft = 0.2;
+  armed = true;
+  update(0.3);
+  check("holding without a new circle drops a charge", charges.length === beforeDecay - 1, "left " + charges.length);
+
+  clearWorld();
+  phase = "play";
+  charges = [{ score: 90, tier: "perfect", R: 70, V: 0.3 }];
+  armed = true;
+  decayLeft = 2;
+  feed([{ x: 120, y: 400, t: 22000 }, { x: 138, y: 396, t: 22040 }]);
+  check("a short tap does not spend the charge", charges.length === 1 && shots.length === 0, "charges " + charges.length);
+
+  clearWorld();
+  phase = "play";
+  lives = 3;
+  spawnBomb(220, 360, 0, 0);
+  const cut = [];
+  for (let i = 0; i <= 6; i++) cut.push({ x: 140 + i * 24, y: 360, t: 20000 + i * 8 });
+  feed(cut);
+  check("a blade on a bomb costs a life", lives === 2, "lives " + lives);
+
+  clearWorld();
+  phase = "play";
+  lives = 3;
+  spawnFruit("lemon", 80, H + 40, 0, 80);
+  update(0.05);
+  check("a dropped fruit costs a life", lives === 2, "lives " + lives);
+
+  document.getElementById("testout").style.display = "block";
+  document.getElementById("testout").textContent = lines.join("\n") + "\n" + fails + " failed";
+  document.title = fails ? "FAIL" : "PASS";
+  return fails;
+}
+
+function stageShowcase() {
+  holdSpawns = true;
+  phase = "play";
+  clearWorld();
+  phase = "play";
+  score = 240;
+  lives = 2;
+  hintAge = 20;
+  const inset = (frac, pad) => clamp(W * frac, pad, W - pad);
+  spawnFruit("plum", inset(0.46, 40), H * 0.17, 8, -8);
+  spawnFruit("lemon", inset(0.16, 40), H * 0.30, 6, 4);
+  spawnFruit("melon", inset(0.64, 56), H * 0.22, -8, 6);
+  spawnFruit("orange", inset(0.74, 46), H * 0.38, -4, -4);
+  spawnBomb(inset(0.84, 48), H * 0.50, -6, -4);
+  spawnFruit("apple", inset(0.38, 40), H * 0.36, 0, 6);
+  const apple = fruits[fruits.length - 1];
+  const swipe = [];
+  const x0 = apple.x - 70, y0 = apple.y + 64;
+  const x1 = apple.x + 52, y1 = apple.y - 48;
+  for (let i = 0; i <= 8; i++) {
+    swipe.push({
+      x: lerp(x0, x1, i / 8),
+      y: lerp(y0, y1, i / 8),
+      t: 1000 + i * 8,
+    });
+  }
+  feed(swipe);
+  const r1 = Math.min(56, W * 0.14);
+  const r2 = Math.min(46, W * 0.12);
+  feed(circlePoints(W * 0.26, H * 0.58, r1, 42, 2000, 14, 5, 2));
+  feed(circlePoints(Math.min(W - r2 - 28, W * 0.70), H * 0.64, r2, 40, 3400, 15, 5, 2.4));
+  for (let i = 0; i < 6; i++) update(0.018);
+  armed = charges.length > 0;
+  aim = -Math.PI / 2;
+  decayLeft = SCORE.hold * 0.72;
+  goldFlash = 0;
+  lifeFlash = 0;
+  shake = 0;
+  const now = performance.now();
+  trail = swipe.map((p, i) => ({
+    x: p.x, y: p.y, t: now - (swipe.length - i) * 12, hot: true,
+  }));
+  frozen = true;
+  stampTrailFreeze();
+}
+
+resize();
+if (params.get("test") === "1") {
+  try { runSelfTests(); } catch (err) {
+    document.getElementById("testout").style.display = "block";
+    document.getElementById("testout").textContent = "FAIL  exception  " + err.stack;
+    document.title = "FAIL";
+  }
+}
+if (params.get("shot") === "1") stageShowcase();
+draw();
+requestAnimationFrame(frame);
+
+window.__CHI = {
+  scoreLoop, analyzeAttempt, fitCircle, computeTurn,
+  chargeQuality, aimSpread, throwSpeed, previewLength, pierceOf, isKoi,
+  SCORE,
+};
+</script>
+</body>
+</html>
