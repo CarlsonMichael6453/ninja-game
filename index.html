@@ -82,15 +82,14 @@ const SCORE = {
   matchRadius: 0.55,
   roughBelow: 60,
   perfectAt: 85,
-  hold: 3.0,
-  spreadLo: 0.55,
-  spreadHi: 0.04,
-  spreadCount: 0.8,
-  speedLo: 820,
-  speedHi: 1750,
-  speedCount: 0.1,
-  previewLo: 78,
-  previewHi: 210,
+  /* A circle's percent is the gun's RPM. 100% → 100 RPM, 60% → 60 RPM.
+     The rate then falls to 0 over rpmDecay seconds. Below rpmStop the
+     barrel stays quiet so the tail of the decay cannot nick a bomb. */
+  rpmDecay: 4,
+  rpmStop: 15,
+  koiRpm: 180,
+  koiBurst: 2.4,
+  bulletSpeed: 1120,
 };
 
 const TIER_COLOR = {
@@ -349,39 +348,15 @@ function scoreLoop(rawPts, prev) {
   };
 }
 
-function chargeQuality(charges) {
-  if (!charges.length) return 0;
-  let s = 0;
-  for (const c of charges) s += c.score;
-  return s / (charges.length * 100);
+/* Most recent circle, not an average: the RPM number and the "last circle"
+   label stay the same value, so a Perfect speeds the gun on that loop. */
+function rpmFromScore(percent) {
+  return percent;
 }
 
-function aimSpread(charges) {
-  const q = chargeQuality(charges);
-  const n = charges.length;
-  return lerp(SCORE.spreadLo, SCORE.spreadHi, q) * lerp(1, SCORE.spreadCount, (n - 1) / 2);
-}
-
-function throwSpeed(charges) {
-  const q = chargeQuality(charges);
-  const n = charges.length;
-  return lerp(SCORE.speedLo, SCORE.speedHi, q) * (1 + SCORE.speedCount * (n - 1));
-}
-
-function previewLength(charges) {
-  const q = chargeQuality(charges);
-  const n = charges.length;
-  return lerp(SCORE.previewLo, SCORE.previewHi, q) * (0.8 + 0.1 * n);
-}
-
-function pierceOf(charges) {
-  let p = 0;
-  for (const c of charges) p += c.tier === "perfect" ? 2 : 1;
-  return p;
-}
-
-function isKoi(charges) {
-  return charges.length === 3 && charges.every((c) => c.tier === "perfect");
+function activeRpm() {
+  if (koiTime > 0) return SCORE.koiRpm;
+  return rpm;
 }
 
 const canvas = document.getElementById("c");
@@ -396,10 +371,13 @@ let score = 0, best = 0, lives = 3, combo = 0, lastHit = 0;
 let charges = [];
 let prevSample = null;
 let lastCircle = null;
-let armed = false;
-let aim = -Math.PI / 2;
+let rpm = 0;
+let rpmAnchor = 0;
 let decayLeft = 0;
-let koiWas = false;
+let shotCooldown = 0;
+let recoil = 0;
+let koiTime = 0;
+let perfectStreak = 0;
 let pointer = null;
 let activeId = null;
 let fruits = [], bombs = [], halves = [], shots = [], particles = [], popups = [], ghosts = [], trail = [], slashes = [];
@@ -409,7 +387,6 @@ let playTime = 0;
 let fruitsSinceBomb = 0;
 let shake = 0, lifeFlash = 0, goldFlash = 0;
 let announce = null;
-let throwT = 0, throwAngle = -Math.PI / 2;
 let ending = 0, overAt = 0;
 let muted = false;
 let holdSpawns = false;
@@ -464,10 +441,10 @@ function ninjaFeet() {
   return { x: W * 0.5, y: H - safe.bottom - 78 };
 }
 
-function handPoint() {
+function muzzlePoint() {
   const feet = ninjaFeet();
   const bob = Math.sin(anim * 2.2) * 1.5;
-  return { x: feet.x + 20, y: feet.y - 70 + bob };
+  return { x: feet.x, y: feet.y - 136 + bob + recoil * 5 };
 }
 
 function unlockAudio() {
@@ -579,20 +556,19 @@ function spawnBomb(x, y, vx, vy) {
   });
 }
 
+/* Arcs are solved so each piece is at a chosen height when it crosses
+   the gun's vertical column. The player times that crossing. */
 function launchProduce(forceBomb) {
-  const margin = 46;
   const fromLeft = Math.random() < 0.5;
-  const x = fromLeft
-    ? margin + Math.random() * W * 0.28
-    : W - margin - Math.random() * W * 0.28;
-  const y = H - safe.bottom - 30;
   const g = gravity();
-  const rise = H * lerp(0.4, 0.64, Math.random());
-  const vy = -Math.sqrt(2 * g * rise);
-  const tApex = -vy / g;
-  const xTarget = fromLeft ? W * lerp(0.42, 0.82, Math.random()) : W * lerp(0.18, 0.58, Math.random());
-  let vx = (xTarget - x) / Math.max(0.3, tApex);
-  vx = clamp(vx, -W * 0.55, W * 0.55);
+  const speed = W * lerp(0.38, 0.7, Math.random());
+  const vx = fromLeft ? speed : -speed;
+  const x = fromLeft ? -40 : W + 40;
+  const t = Math.max(0.35, (W * 0.5 - x) / vx);
+  const yCross = H * lerp(0.14, 0.5, Math.random());
+  const y = H * lerp(0.32, 0.7, Math.random());
+  let vy = (yCross - y - 0.5 * g * t * t) / t;
+  vy = clamp(vy, -H * 1.7, H * 0.35);
   const difficulty = Math.min(1, playTime / 50);
   const bombOk = playTime > 8 && fruitsSinceBomb >= 4 && Math.random() < lerp(0.1, 0.2, difficulty);
   if (forceBomb || bombOk) {
@@ -645,20 +621,15 @@ function splitFruit(f, dirx, diry, baseScore) {
   if (navigator.vibrate) navigator.vibrate(8);
 }
 
-function explodeBomb(b, fromBlade) {
+function explodeBomb(b) {
   const idx = bombs.indexOf(b);
   if (idx < 0) return;
   bombs.splice(idx, 1);
   burst(b.x, b.y, "#ff8a3a", 22, 320, 0.5);
   burst(b.x, b.y, "#2a242c", 10, 180, 0.4);
   burst(b.x, b.y, "#ffd56a", 8, 260, 0.35);
-  if (fromBlade) {
-    loseLife();
-    popup(b.x, b.y - 20, "Bomb", "#ffb4a8", 0.8);
-  } else {
-    award(40, b.x, b.y);
-    blip(180, 0.12, "sine", 0.04, 90);
-  }
+  loseLife();
+  popup(b.x, b.y - 20, "Bomb", "#ffb4a8", 0.8);
 }
 
 function trySlice(a, b) {
@@ -669,17 +640,19 @@ function trySlice(a, b) {
   }
   const bombSnap = bombs.slice();
   for (const bomb of bombSnap) {
-    if (segHits(a.x, a.y, b.x, b.y, bomb.x, bomb.y, bomb.r)) explodeBomb(bomb, true);
+    if (segHits(a.x, a.y, b.x, b.y, bomb.x, bomb.y, bomb.r)) explodeBomb(bomb);
   }
 }
 
 function addCharge(result) {
-  const wasKoi = isKoi(charges);
   charges.push({ score: result.score, tier: result.tier, R: result.R, V: result.V });
   if (charges.length > 3) charges.shift();
   prevSample = { R: result.R, V: result.V };
   lastCircle = result;
-  decayLeft = SCORE.hold;
+  rpm = rpmFromScore(result.score);
+  rpmAnchor = rpm;
+  decayLeft = SCORE.rpmDecay;
+  shotCooldown = 0;
   pipPulse = 1;
   const bonus = result.tier === "perfect" ? 15 : result.tier === "clean" ? 6 : 0;
   if (bonus) score += bonus;
@@ -715,15 +688,18 @@ function addCharge(result) {
   } else {
     blip(240, 0.07, "triangle", 0.028);
   }
-  const nowKoi = isKoi(charges);
-  if (nowKoi && !wasKoi) {
-    announce = { text: "KOI FLAME", sub: "Flick to release", life: 1.15, max: 1.15 };
-    addShake(6);
+  if (result.tier === "perfect") perfectStreak += 1;
+  else perfectStreak = 0;
+  if (perfectStreak >= 3) {
+    perfectStreak = 0;
+    koiTime = SCORE.koiBurst;
+    shotCooldown = 0;
+    announce = { text: "KOI FLAME", sub: "Flaming rounds", life: 1.15, max: 1.15 };
+    addShake(8);
     goldFlash = 1;
     blip(220, 0.22, "sine", 0.04, 660);
     blip(880, 0.18, "triangle", 0.03);
   }
-  koiWas = nowKoi;
 }
 
 function labelTier(tier) {
@@ -736,67 +712,47 @@ function considerLoop(found) {
   if (!pointer || found.type !== "loop") return;
   pointer.loopStart += found.endOffset;
   pointer.circled = true;
-  pointer.aiming = false;
   const scored = scoreLoop(found.pts, prevSample);
   const lim = radiusLimits();
   if (scored.accepted && scored.R >= lim.minR && scored.R <= lim.maxR) addCharge(scored);
 }
 
-function throwNow(angle) {
-  if (!charges.length || phase !== "play") return;
-  const koi = isKoi(charges);
-  const spread = aimSpread(charges);
-  const speed = throwSpeed(charges);
-  const pierce = koi ? Infinity : pierceOf(charges);
-  const aimNow = angle + (Math.random() * 2 - 1) * spread;
-  const hand = handPoint();
+function fireBullet(koi) {
+  const m = muzzlePoint();
   shots.push({
-    x: hand.x,
-    y: hand.y,
-    vx: Math.cos(aimNow) * speed,
-    vy: Math.sin(aimNow) * speed,
-    rot: Math.random() * TAU,
-    pierce,
-    koi,
-    hits: new Set(),
-    life: koi ? 1.6 : 1.15,
-    trail: [],
+    x: m.x,
+    y: m.y,
+    px: m.x,
+    py: m.y,
+    vx: 0,
+    vy: -SCORE.bulletSpeed,
+    koi: !!koi,
+    r: koi ? 8 : 4,
+    life: 1.3,
   });
-  charges = [];
-  prevSample = null;
-  armed = false;
-  decayLeft = 0;
-  koiWas = false;
-  aim = -Math.PI / 2;
-  throwT = 1;
-  throwAngle = aimNow;
-  if (koi) {
-    addShake(15);
-    announce = { text: "KOI FLAME", sub: "", life: 0.7, max: 0.7 };
-    blip(160, 0.28, "sine", 0.05, 520);
-    blip(740, 0.2, "triangle", 0.03);
-    burst(hand.x, hand.y, "#ff7a45", 18, 240, 0.4);
-  } else {
-    blip(340, 0.1, "triangle", 0.03, 140);
-    burst(hand.x, hand.y, "#e8eef8", 8, 160, 0.25);
-  }
+  recoil = 1;
+  blip(koi ? 160 : 640, 0.025, "square", koi ? 0.03 : 0.016, koi ? 70 : 280);
 }
 
-function classifyFlick(points) {
-  if (!points || points.length < 2) return null;
-  const a = points[0];
-  const b = points[points.length - 1];
-  const dt = b.t - a.t;
-  if (dt < 20 || dt > 420) return null;
-  let path = 0;
-  for (let i = 1; i < points.length; i++) path += dist(points[i - 1], points[i]);
-  const chord = dist(a, b);
-  if (path < 36) return null;
-  if (chord / path < 0.68) return null;
-  if (path / dt < 0.42) return null;
-  const turn = computeTurn(points);
-  if (Math.abs(turn.signed) > 0.8 || turn.reverse > 1.05) return null;
-  return Math.atan2(b.y - a.y, b.x - a.x);
+function tickGun(dt) {
+  const circling = pointer && pointer.circled;
+  if (koiTime > 0) koiTime = Math.max(0, koiTime - dt);
+  else if (!circling && rpmAnchor > 0) {
+    decayLeft -= dt;
+    if (decayLeft <= 0) {
+      decayLeft = 0;
+      rpm = 0;
+      rpmAnchor = 0;
+    } else rpm = rpmAnchor * (decayLeft / SCORE.rpmDecay);
+  }
+  if (recoil > 0) recoil = Math.max(0, recoil - dt * 7);
+  const rate = activeRpm();
+  if (rate < SCORE.rpmStop) return;
+  shotCooldown -= dt;
+  if (shotCooldown <= 0) {
+    fireBullet(koiTime > 0);
+    shotCooldown = 60 / rate;
+  }
 }
 
 function recentStraight(points) {
@@ -828,7 +784,6 @@ function pointerDown(x, y, t) {
     points: [{ x, y, t }],
     loopStart: 0,
     circled: false,
-    aiming: armed && charges.length > 0,
   };
 }
 
@@ -839,7 +794,7 @@ function pointerMove(x, y, t) {
   if (Math.hypot(x - last.x, y - last.y) < 4) return;
   const curr = { x, y, t };
   pts.push(curr);
-  trail.push({ x, y, t, hot: !pointer.circled && !pointer.aiming });
+  trail.push({ x, y, t, hot: !pointer.circled });
   if (trail.length > 40) trail.shift();
   if (pts.length > 520 && pointer.loopStart > 180) {
     pts.splice(0, pointer.loopStart);
@@ -851,7 +806,6 @@ function pointerMove(x, y, t) {
   const found = analyzeAttempt(attempt, lim);
   if (!pointer.circled && Math.abs(found.signed) > 0.75 && found.path > 48 && found.reverse < 0.55) {
     pointer.circled = true;
-    pointer.aiming = false;
   }
   if (found.type === "slide") {
     let acc = 0;
@@ -868,15 +822,10 @@ function pointerMove(x, y, t) {
     considerLoop(found);
   }
 
-  if (pointer.aiming && !pointer.circled && pts.length >= 2) {
-    const origin = pts[0];
-    if (dist(origin, curr) > 18) aim = Math.atan2(curr.y - origin.y, curr.x - origin.x);
-  }
-
   const dt = Math.max(1, t - last.t);
   const speed = Math.hypot(curr.x - last.x, curr.y - last.y) / dt;
   const gesture = computeTurn(attempt);
-  if (!pointer.circled && !pointer.aiming && speed > 0.52 && Math.abs(gesture.signed) < 0.6 && recentStraight(pts)) {
+  if (!pointer.circled && speed > 0.52 && Math.abs(gesture.signed) < 0.6 && recentStraight(pts)) {
     trySlice(last, curr);
   }
 }
@@ -889,9 +838,6 @@ function pointerUp(t) {
   const lim = radiusLimits();
   const found = analyzeAttempt(attempt, { ...lim, finalize: true });
   if (found.type === "loop") considerLoop(found);
-  const flick = !pointer.circled ? classifyFlick(pts) : null;
-  if (charges.length && flick) throwNow(flick);
-  else if (charges.length) armed = true;
   pointer = null;
   if (frozen) stampTrailFreeze();
 }
@@ -909,9 +855,10 @@ function clearWorld() {
   fruits = []; bombs = []; halves = []; shots = [];
   particles = []; popups = []; ghosts = []; trail = []; slashes = [];
   charges = []; prevSample = null; lastCircle = null;
-  armed = false; aim = -Math.PI / 2; decayLeft = 0; koiWas = false;
+  rpm = 0; rpmAnchor = 0; decayLeft = 0; shotCooldown = 0; recoil = 0;
+  koiTime = 0; perfectStreak = 0;
   combo = 0; pointer = null; announce = null;
-  shake = 0; lifeFlash = 0; goldFlash = 0; throwT = 0;
+  shake = 0; lifeFlash = 0; goldFlash = 0;
 }
 
 function restart() {
@@ -929,7 +876,6 @@ function update(dt) {
   if (goldFlash > 0) goldFlash = Math.max(0, goldFlash - dt * 3.4);
   if (lifeFlash > 0) lifeFlash = Math.max(0, lifeFlash - dt * 1.8);
   if (pipPulse > 0) pipPulse = Math.max(0, pipPulse - dt * 2.4);
-  if (throwT > 0) throwT = Math.max(0, throwT - dt * 3.2);
   shake = Math.max(0, shake - dt * 28);
   if (announce) {
     announce.life -= dt;
@@ -951,19 +897,7 @@ function update(dt) {
 
   hintAge += dt;
   playTime += dt;
-  const circling = pointer && pointer.circled;
-  if (charges.length && !circling) {
-    decayLeft -= dt;
-    if (decayLeft <= 0) {
-      charges.shift();
-      if (!charges.length) {
-        prevSample = null;
-        armed = false;
-        decayLeft = 0;
-        koiWas = false;
-      } else decayLeft = SCORE.hold;
-    }
-  }
+  tickGun(dt);
 
   if (!holdSpawns) {
     spawnIn -= dt;
@@ -992,17 +926,17 @@ function update(dt) {
     b.rot += dt * 0.8;
     b.fuse += dt * 14;
   }
-  const missed = [];
+  const kept = [];
   for (const f of fruits) {
-    if (f.y - f.r > H + 8 && f.vy > 0) missed.push(f);
+    const offBottom = f.y - f.r > H + 8 && f.vy > 0;
+    const offSide = f.x < -90 || f.x > W + 90;
+    if (offBottom) {
+      loseLife();
+      if (phase !== "play") break;
+    } else if (!offSide) kept.push(f);
   }
-  for (const f of missed) {
-    const idx = fruits.indexOf(f);
-    if (idx >= 0) fruits.splice(idx, 1);
-    loseLife();
-    if (phase !== "play") break;
-  }
-  bombs = bombs.filter((b) => b.y - b.r < H + 40);
+  if (phase === "play") fruits = kept;
+  bombs = bombs.filter((b) => b.y - b.r < H + 40 && b.x > -90 && b.x < W + 90);
 
   for (const h of halves) {
     h.vy += g * dt;
@@ -1017,53 +951,33 @@ function update(dt) {
   for (const p of shotSnap) {
     if (!shots.includes(p)) continue;
     p.life -= dt;
-    p.x += p.vx * dt;
+    p.px = p.x;
+    p.py = p.y;
     p.y += p.vy * dt;
-    p.rot += dt * (p.koi ? 0 : 16);
-    p.trail.push({ x: p.x, y: p.y });
-    if (p.trail.length > 8) p.trail.shift();
-    if (p.koi && Math.random() < 0.8) {
-      burst(p.x - p.vx * 0.02, p.y - p.vy * 0.02, Math.random() < 0.5 ? "#ff7a45" : "#ffd56a", 1, 60, 0.35);
+    if (p.koi && Math.random() < 0.7) {
+      burst(p.x, p.y + 8, Math.random() < 0.5 ? "#ff7a45" : "#ffd56a", 1, 40, 0.28);
     }
-    const fruitSnap = fruits.slice();
+    let hit = false;
+    const fruitSnap = fruits.slice().sort((a, b) => b.y - a.y);
     for (const f of fruitSnap) {
-      if (!shots.includes(p)) break;
-      if (p.hits.has(f.id)) continue;
-      const reach = f.r + (p.koi ? 34 : 15);
-      if (Math.hypot(f.x - p.x, f.y - p.y) < reach) {
-        p.hits.add(f.id);
-        splitFruit(f, p.vx, p.vy, p.koi ? 30 : 18);
-        if (!p.koi) {
-          p.pierce -= 1;
-          if (p.pierce <= 0) {
-            burst(p.x, p.y, "#e8eef8", 10, 200, 0.3);
-            shots.splice(shots.indexOf(p), 1);
-            break;
-          }
+      if (segHits(p.x, p.py, p.x, p.y, f.x, f.y, f.r + p.r)) {
+        splitFruit(f, 0, -1, p.koi ? 16 : 12);
+        hit = true;
+        break;
+      }
+    }
+    if (!hit) {
+      const bombSnap = bombs.slice().sort((a, b) => b.y - a.y);
+      for (const b of bombSnap) {
+        if (segHits(p.x, p.py, p.x, p.y, b.x, b.y, b.r + p.r)) {
+          explodeBomb(b);
+          hit = true;
+          break;
         }
       }
     }
-    if (!shots.includes(p)) continue;
-    const bombSnap = bombs.slice();
-    for (const b of bombSnap) {
-      if (!shots.includes(p)) break;
-      const reach = b.r + (p.koi ? 34 : 15);
-      if (Math.hypot(b.x - p.x, b.y - p.y) < reach) {
-        explodeBomb(b, false);
-        if (!p.koi) {
-          p.pierce -= 1;
-          if (p.pierce <= 0) {
-            shots.splice(shots.indexOf(p), 1);
-            break;
-          }
-        }
-      }
-    }
-    if (!shots.includes(p)) continue;
-    if (p.life <= 0 || p.x < -120 || p.x > W + 120 || p.y < -120 || p.y > H + 120) {
-      const i = shots.indexOf(p);
-      if (i >= 0) shots.splice(i, 1);
-    }
+    const i = shots.indexOf(p);
+    if (i >= 0 && (hit || p.life <= 0 || p.y < -40)) shots.splice(i, 1);
   }
 
   stepBodies(dt);
@@ -1284,27 +1198,6 @@ function drawBomb(b) {
   ctx.restore();
 }
 
-function drawShuriken(x, y, rot, s, alpha) {
-  ctx.save();
-  ctx.translate(x, y);
-  ctx.rotate(rot);
-  ctx.globalAlpha = alpha;
-  ctx.fillStyle = "#e7eef8";
-  ctx.beginPath();
-  for (let i = 0; i < 4; i++) {
-    const a = i * Math.PI / 2;
-    ctx.lineTo(Math.cos(a) * s, Math.sin(a) * s);
-    ctx.lineTo(Math.cos(a + 0.42) * s * 0.28, Math.sin(a + 0.42) * s * 0.28);
-  }
-  ctx.closePath();
-  ctx.fill();
-  ctx.fillStyle = "#d64545";
-  ctx.beginPath();
-  ctx.arc(0, 0, s * 0.16, 0, TAU);
-  ctx.fill();
-  ctx.restore();
-}
-
 function drawKoi(x, y, angle, scale, t) {
   ctx.save();
   ctx.translate(x, y);
@@ -1359,27 +1252,67 @@ function drawLantern() {
   ctx.fill();
 }
 
+function drawColumn() {
+  const m = muzzlePoint();
+  ctx.save();
+  ctx.setLineDash([4, 9]);
+  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = koiTime > 0 ? "rgba(255, 150, 80, 0.4)" : "rgba(243, 226, 170, 0.18)";
+  ctx.beginPath();
+  ctx.moveTo(m.x, safe.top + 96);
+  ctx.lineTo(m.x, m.y - 6);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.restore();
+}
+
+function drawGun() {
+  const m = muzzlePoint();
+  const hot = koiTime > 0;
+  ctx.save();
+  ctx.translate(m.x, m.y);
+  ctx.fillStyle = "#141a28";
+  roundRect(-13, 48, 26, 20, 4);
+  ctx.fill();
+  ctx.fillStyle = "#8a5a32";
+  roundRect(8, 54, 7, 16, 2);
+  ctx.fill();
+  ctx.fillStyle = "#3d4860";
+  roundRect(-5, 0, 10, 56, 2);
+  ctx.fill();
+  ctx.fillStyle = "#2a3144";
+  roundRect(-6, 18, 12, 8, 1);
+  ctx.fill();
+  ctx.fillStyle = hot ? "#ff7a45" : "#e2c56a";
+  roundRect(-7, -5, 14, 7, 2);
+  ctx.fill();
+  if (recoil > 0.15) {
+    ctx.strokeStyle = hot ? "rgba(255, 170, 70, 0.95)" : "rgba(255, 250, 230, 0.95)";
+    ctx.lineWidth = 3;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(0, -6);
+    ctx.lineTo(0, -6 - 22 * recoil);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
 function drawNinja() {
   const feet = ninjaFeet();
   const bob = Math.sin(anim * 2.2) * 1.5;
   const x = feet.x;
   const y = feet.y + bob;
-  const koi = isKoi(charges);
-  if (charges.length) {
+  const spinning = rpm >= SCORE.rpmStop || koiTime > 0;
+  if (spinning) {
     ctx.save();
     ctx.translate(x, y - 78);
-    const pulse = 0.35 + Math.sin(anim * 5) * 0.1 + pipPulse * 0.15;
-    ctx.strokeStyle = koi ? "rgba(255, 122, 60, " + pulse + ")" : "rgba(231, 195, 106, " + (pulse * 0.7) + ")";
-    ctx.lineWidth = koi ? 3 : 2;
+    const pulse = 0.28 + Math.sin(anim * 5) * 0.08 + pipPulse * 0.12;
+    ctx.strokeStyle = koiTime > 0 ? "rgba(255, 122, 60, " + (pulse + 0.2) + ")" : "rgba(231, 195, 106, " + pulse + ")";
+    ctx.lineWidth = koiTime > 0 ? 3 : 2;
     ctx.beginPath();
     ctx.arc(0, 0, 46 + Math.sin(anim * 4) * 2, 0, TAU);
     ctx.stroke();
-    if (koi) {
-      ctx.strokeStyle = "rgba(255, 80, 40, 0.35)";
-      ctx.beginPath();
-      ctx.arc(0, 0, 58, 0, TAU);
-      ctx.stroke();
-    }
     ctx.restore();
   }
   ctx.fillStyle = "rgba(0,0,0,0.28)";
@@ -1387,19 +1320,14 @@ function drawNinja() {
   ctx.ellipse(x, feet.y + 2, 26, 6, 0, 0, TAU);
   ctx.fill();
 
-  const arm = throwT > 0 ? (1 - throwT) : 0;
   ctx.strokeStyle = "#1c2436";
   ctx.lineWidth = 7;
   ctx.lineCap = "round";
   ctx.beginPath();
-  if (arm > 0) {
-    const reach = 26 + arm * 18;
-    ctx.moveTo(x + 8, y - 70);
-    ctx.lineTo(x + 8 + Math.cos(throwAngle) * reach, y - 70 + Math.sin(throwAngle) * reach);
-  } else {
-    ctx.moveTo(x + 10, y - 68);
-    ctx.lineTo(x + 22, y - 50);
-  }
+  ctx.moveTo(x - 8, y - 72);
+  ctx.lineTo(x - 4, y - 96);
+  ctx.moveTo(x + 8, y - 72);
+  ctx.lineTo(x + 4, y - 96);
   ctx.stroke();
 
   ctx.fillStyle = "#1c2436";
@@ -1429,41 +1357,6 @@ function drawNinja() {
   ctx.moveTo(x + 16, y - 117);
   ctx.quadraticCurveTo(x + 30, y - 122 + wave, x + 42, y - 108 + wave);
   ctx.stroke();
-
-  if (charges.length && throwT <= 0) {
-    drawShuriken(x + 24, y - 52, anim * 6, koi ? 11 : 8, 1);
-  }
-}
-
-function drawPreview() {
-  if (!charges.length || (phase !== "play" && phase !== "ending")) return;
-  const koi = isKoi(charges);
-  const len = previewLength(charges);
-  const spread = aimSpread(charges);
-  const o = handPoint();
-  ctx.save();
-  ctx.translate(o.x, o.y);
-  ctx.rotate(aim);
-  ctx.beginPath();
-  ctx.moveTo(0, 0);
-  ctx.arc(0, 0, len, -spread, spread);
-  ctx.closePath();
-  ctx.fillStyle = koi ? "rgba(255, 110, 50, 0.16)" : "rgba(231, 195, 106, 0.13)";
-  ctx.fill();
-  ctx.setLineDash([7, 7]);
-  ctx.lineWidth = koi ? 3 : 2;
-  ctx.strokeStyle = koi ? "rgba(255, 150, 80, 0.9)" : "rgba(243, 226, 170, 0.85)";
-  ctx.beginPath();
-  ctx.moveTo(12, 0);
-  ctx.lineTo(len, 0);
-  ctx.stroke();
-  ctx.setLineDash([]);
-  ctx.fillStyle = koi ? "#ffb089" : "#f3e2aa";
-  ctx.font = "12px " + FONT;
-  ctx.textAlign = "left";
-  ctx.textBaseline = "middle";
-  ctx.fillText(koi ? "KOI" : "×" + pierceOf(charges), len + 8, 0);
-  ctx.restore();
 }
 
 function drawTrail() {
@@ -1561,13 +1454,22 @@ function drawHUD() {
     ctx.stroke();
   }
 
-  const pipY = top + 58;
+  const shown = Math.round(activeRpm());
+  const rpmColor = koiTime > 0 ? "#ffb089" : shown >= 85 ? "#ffd56a" : shown >= 60 ? "#f4f7fb" : shown >= SCORE.rpmStop ? "#9eb0c6" : "rgba(247,241,228,0.35)";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+  ctx.font = "700 34px " + FONT;
+  ctx.fillStyle = rpmColor;
+  ctx.fillText(String(shown), safe.left + 18, top + 50);
+  ctx.font = "700 12px " + FONT;
+  ctx.fillText(koiTime > 0 ? "KOI RPM" : "RPM", safe.left + 18 + (shown >= 100 ? 62 : shown >= 10 ? 44 : 26), top + 68);
+
+  const pipY = top + 96;
   let px = safe.left + 22;
-  const koi = isKoi(charges);
   for (let i = 0; i < 3; i++) {
     const c = charges[i];
     ctx.beginPath();
-    ctx.arc(px, pipY, 8, 0, TAU);
+    ctx.arc(px, pipY, 7, 0, TAU);
     if (c) {
       ctx.fillStyle = TIER_COLOR[c.tier];
       ctx.fill();
@@ -1581,38 +1483,30 @@ function drawHUD() {
       ctx.lineWidth = 1.5;
       ctx.stroke();
     }
-    px += 24;
+    px += 22;
   }
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
   ctx.font = "14px " + FONT;
   if (lastCircle) {
     ctx.fillStyle = TIER_COLOR[lastCircle.tier];
-    ctx.fillText(lastCircle.score + "%  " + labelTier(lastCircle.tier), safe.left + 92, pipY);
+    ctx.fillText(lastCircle.score + "%  " + labelTier(lastCircle.tier), safe.left + 86, pipY);
   } else {
     ctx.fillStyle = "rgba(247,241,228,0.45)";
-    ctx.fillText("Draw a circle", safe.left + 92, pipY);
+    ctx.fillText("Draw a circle", safe.left + 86, pipY);
   }
 
-  const barW = 86;
+  const barW = 108;
   const barX = safe.left + 14;
   const barY = pipY + 16;
   ctx.fillStyle = "rgba(247,241,228,0.12)";
   roundRect(barX, barY, barW, 4, 2);
   ctx.fill();
-  if (charges.length) {
-    const frac = clamp(decayLeft / SCORE.hold, 0, 1);
-    ctx.fillStyle = koi ? "#ff7a45" : "#e7c36a";
+  if (rpmAnchor > 0) {
+    const frac = clamp(decayLeft / SCORE.rpmDecay, 0, 1);
+    ctx.fillStyle = koiTime > 0 ? "#ff7a45" : "#e7c36a";
     roundRect(barX, barY, Math.max(4, barW * frac), 4, 2);
     ctx.fill();
-  }
-
-  if (koi && phase === "play") {
-    ctx.font = "700 12px " + FONT;
-    ctx.fillStyle = "#ffb089";
-    ctx.textAlign = "left";
-    ctx.textBaseline = "top";
-    ctx.fillText("KOI FLAME", safe.left + 18, barY + 10);
   }
 
   ctx.textAlign = "right";
@@ -1623,16 +1517,15 @@ function drawHUD() {
 
   if (phase === "play") {
     let lines = [];
-    if (isKoi(charges) && armed) lines = ["Koi Flame — flick to release"];
-    else if (armed) lines = ["Flick to throw"];
-    else if (charges.length && pointer) lines = ["Lift, then flick"];
-    else if (hintAge < 8 && !charges.length) lines = ["Swipe to slice", "Circle, lift, flick to throw"];
+    if (koiTime > 0) lines = ["Koi Flame"];
+    else if (hintAge < 7 && rpm < 1) lines = ["Circle to spin the gun", "Time fruit over the barrel"];
+    else if (rpm >= SCORE.rpmStop) lines = ["Time the column"];
     if (lines.length) {
       ctx.textAlign = "center";
       ctx.textBaseline = "bottom";
       ctx.font = "14px " + FONT;
-      ctx.fillStyle = armed || isKoi(charges) ? "rgba(255, 213, 106, 0.92)" : "rgba(247,241,228,0.78)";
-      const base = ninjaFeet().y - 148;
+      ctx.fillStyle = koiTime > 0 || rpm >= 85 ? "rgba(255, 213, 106, 0.92)" : "rgba(247,241,228,0.78)";
+      const base = ninjaFeet().y - 156;
       lines.forEach((line, i) => ctx.fillText(line, W * 0.5, base + i * 18));
     }
   }
@@ -1703,6 +1596,7 @@ function draw() {
   drawWater();
   drawDock();
   drawShadows();
+  if (phase === "play" || phase === "ending") drawColumn();
   for (const f of fruits) drawFruitBody(f);
   for (const b of bombs) drawBomb(b);
   for (const h of halves) drawHalf(h);
@@ -1719,24 +1613,21 @@ function draw() {
     ctx.stroke();
     ctx.restore();
   }
+  ctx.lineCap = "round";
   for (const p of shots) {
-    if (p.koi) {
-      for (let i = 0; i < p.trail.length; i++) {
-        const tr = p.trail[i];
-        ctx.fillStyle = "rgba(255, 122, 60, " + (i / p.trail.length) * 0.35 + ")";
-        ctx.beginPath();
-        ctx.arc(tr.x, tr.y, 10, 0, TAU);
-        ctx.fill();
-      }
-      const ang = Math.atan2(p.vy, p.vx);
-      drawKoi(p.x, p.y, ang, 1.15, anim);
-    } else {
-      for (let i = 0; i < p.trail.length; i += 2) {
-        const tr = p.trail[i];
-        drawShuriken(tr.x, tr.y, p.rot - i, 8, 0.18);
-      }
-      drawShuriken(p.x, p.y, p.rot, 13, 1);
-    }
+    const len = p.koi ? 52 : 40;
+    ctx.strokeStyle = p.koi ? "rgba(255, 120, 50, 0.45)" : "rgba(255, 214, 120, 0.55)";
+    ctx.lineWidth = p.koi ? 9 : 7;
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y);
+    ctx.lineTo(p.x, p.y + len);
+    ctx.stroke();
+    ctx.strokeStyle = p.koi ? "#ffe0b0" : "#fffaf0";
+    ctx.lineWidth = p.koi ? 3.5 : 2.6;
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y);
+    ctx.lineTo(p.x, p.y + len);
+    ctx.stroke();
   }
   for (const p of particles) {
     ctx.globalAlpha = clamp(p.life / p.max, 0, 1);
@@ -1748,7 +1639,7 @@ function draw() {
   ctx.globalAlpha = 1;
   drawLantern();
   drawNinja();
-  drawPreview();
+  drawGun();
   drawTrail();
   for (const g of ghosts) {
     const a = clamp(g.life / g.max, 0, 1);
@@ -1789,8 +1680,8 @@ function draw() {
   if (phase === "title") {
     drawOverlay("Chi Circle", [
       "Swipe fruit. Leave the bombs.",
-      "Draw circles to stack a charge.",
-      "Lift, then flick the throw.",
+      "Circles spin the gun straight up.",
+      "Time them over the barrel.",
     ], "Tap to begin");
   } else if (phase === "over") {
     drawOverlay("Still water", [
@@ -1990,55 +1881,98 @@ function runSelfTests() {
   feed(swipe);
   check("swipe slices a fruit", fruits.length === before - 1, "fruits " + fruits.length + " score " + score);
 
+  check("score percent maps straight onto RPM", rpmFromScore(100) === 100 && rpmFromScore(60) === 60 && rpmFromScore(40) === 40);
+
   clearWorld();
   phase = "play";
+  holdSpawns = true;
   feed(circlePoints(160, 520, 72, 48, 8000, 16, 6, 0));
-  check("one circle stacks a charge", charges.length === 1, "n " + charges.length + " last " + (lastCircle && lastCircle.score));
+  check("the latest circle sets RPM to its score", charges.length === 1 && rpm === lastCircle.score && rpm >= 97, "rpm " + rpm);
 
   clearWorld();
   phase = "play";
+  holdSpawns = true;
   feed(circlePoints(180, 420, 70, 36, 30000, 16, 36 * 2 + 10, 0));
-  check("one stroke of three loops stacks three charges", charges.length === 3, charges.map((c) => c.score).join(","));
-  check("three perfect loops arm Koi Flame", isKoi(charges), charges.map((c) => c.tier + ":" + c.score).join(", "));
+  check("three perfect loops trigger Koi Flame", koiTime > 0, "koi " + koiTime.toFixed(2) + " rpm " + activeRpm());
 
   clearWorld();
   phase = "play";
-  feed(circlePoints(150, 480, 68, 40, 10000, 14, 5, 0));
-  feed(circlePoints(150, 480, 68, 40, 12000, 14, 5, 0));
-  feed(circlePoints(150, 480, 68, 40, 14000, 14, 5, 0));
-  check("separate circles also arm Koi Flame", isKoi(charges), charges.map((c) => c.tier + ":" + c.score).join(", "));
-
-  const saved = charges.map((c) => ({ score: c.score, tier: c.tier, R: c.R, V: c.V }));
-  const flick = [];
-  for (let i = 0; i <= 6; i++) flick.push({ x: 180, y: 640 - i * 16, t: 18000 + i * 10 });
-  feed(flick);
-  check("flick throws and spends charges", shots.length === 1 && charges.length === 0 && shots[0].koi, "shots " + shots.length);
-
-  shots = [];
-  charges = saved.map((c) => ({ ...c }));
-  const beforeDecay = charges.length;
-  prevSample = { R: 68, V: 0.3 };
-  decayLeft = 0.2;
-  armed = true;
-  update(0.3);
-  check("holding without a new circle drops a charge", charges.length === beforeDecay - 1, "left " + charges.length);
+  holdSpawns = true;
+  rpm = 80;
+  rpmAnchor = 80;
+  decayLeft = SCORE.rpmDecay;
+  feed([{ x: 120, y: 400, t: 22000 }, { x: 150, y: 392, t: 22050 }]);
+  check("a swipe leaves the gun rate alone", rpm === 80, "rpm " + rpm);
 
   clearWorld();
   phase = "play";
-  charges = [{ score: 90, tier: "perfect", R: 70, V: 0.3 }];
-  armed = true;
-  decayLeft = 2;
-  feed([{ x: 120, y: 400, t: 22000 }, { x: 138, y: 396, t: 22040 }]);
-  check("a short tap does not spend the charge", charges.length === 1 && shots.length === 0, "charges " + charges.length);
+  holdSpawns = true;
+  koiTime = 0;
+  rpm = 100;
+  rpmAnchor = 100;
+  decayLeft = SCORE.rpmDecay;
+  shotCooldown = 1;
+  update(2);
+  check("RPM falls linearly over the decay window", Math.abs(rpm - 50) < 1, "rpm " + rpm.toFixed(2));
+  update(2);
+  check("RPM reaches zero when the window ends", rpm === 0 && activeRpm() === 0, "rpm " + rpm);
 
   clearWorld();
   phase = "play";
+  holdSpawns = true;
+  koiTime = 0;
+  rpm = 100;
+  rpmAnchor = 100;
+  decayLeft = SCORE.rpmDecay;
+  shotCooldown = 0;
+  update(0.02);
+  const shot = shots[0];
+  check("the gun fires straight up the center column", !!shot && shot.vx === 0 && shot.vy < 0 && Math.abs(shot.x - W * 0.5) < 0.5, shot ? "x " + shot.x.toFixed(1) : "no shot");
+
+  const col = W * 0.5;
+  spawnFruit("apple", col, (shot ? shot.y : 400) - 70, 0, 0);
+  fruits[0].r = 28;
+  const scoreBefore = score;
+  for (let i = 0; i < 14; i++) update(0.016);
+  check("a bullet pops fruit on the column", fruits.length === 0 && score > scoreBefore, "fruits " + fruits.length + " score " + score);
+
+  clearWorld();
+  phase = "play";
+  holdSpawns = true;
+  lives = 3;
+  koiTime = 0;
+  rpm = 100;
+  rpmAnchor = 100;
+  decayLeft = SCORE.rpmDecay;
+  shotCooldown = 0;
+  const my = muzzlePoint().y;
+  spawnBomb(col, my - 90, 0, 0);
+  for (let i = 0; i < 12; i++) {
+    if (lives < 3) break;
+    update(0.016);
+  }
+  check("a bullet on a bomb costs a life", lives === 2, "lives " + lives);
+
+  clearWorld();
+  phase = "play";
+  holdSpawns = true;
+  koiTime = 0;
+  rpm = 10;
+  rpmAnchor = 10;
+  decayLeft = SCORE.rpmDecay;
+  shotCooldown = 0;
+  update(0.4);
+  check("below 15 RPM the gun stays quiet", shots.length === 0, "shots " + shots.length + " rpm " + rpm.toFixed(1));
+
+  clearWorld();
+  phase = "play";
+  holdSpawns = true;
   lives = 3;
   spawnBomb(220, 360, 0, 0);
   const cut = [];
   for (let i = 0; i <= 6; i++) cut.push({ x: 140 + i * 24, y: 360, t: 20000 + i * 8 });
   feed(cut);
-  check("a blade on a bomb costs a life", lives === 2, "lives " + lives);
+  check("a blade on a bomb costs a life", lives === 2 && bombs.length === 0, "lives " + lives);
 
   clearWorld();
   phase = "play";
@@ -2061,42 +1995,37 @@ function stageShowcase() {
   score = 240;
   lives = 2;
   hintAge = 20;
+  const col = W * 0.5;
   const inset = (frac, pad) => clamp(W * frac, pad, W - pad);
-  spawnFruit("plum", inset(0.46, 40), H * 0.17, 8, -8);
-  spawnFruit("lemon", inset(0.16, 40), H * 0.30, 6, 4);
-  spawnFruit("melon", inset(0.64, 56), H * 0.22, -8, 6);
-  spawnFruit("orange", inset(0.74, 46), H * 0.38, -4, -4);
-  spawnBomb(inset(0.84, 48), H * 0.50, -6, -4);
-  spawnFruit("apple", inset(0.38, 40), H * 0.36, 0, 6);
+  spawnFruit("plum", inset(0.28, 36), H * 0.18, 40, 12);
+  spawnFruit("lemon", inset(0.16, 36), H * 0.36, 70, -20);
+  spawnFruit("melon", inset(0.74, 52), H * 0.22, -55, 16);
+  spawnFruit("orange", inset(0.82, 40), H * 0.42, -80, -10);
+  spawnBomb(inset(0.7, 40), H * 0.52, -90, -16);
+  spawnFruit("apple", col, H * 0.36, 8, 6);
   const apple = fruits[fruits.length - 1];
-  const swipe = [];
-  const x0 = apple.x - 70, y0 = apple.y + 64;
-  const x1 = apple.x + 52, y1 = apple.y - 48;
-  for (let i = 0; i <= 8; i++) {
-    swipe.push({
-      x: lerp(x0, x1, i / 8),
-      y: lerp(y0, y1, i / 8),
-      t: 1000 + i * 8,
-    });
-  }
-  feed(swipe);
-  const r1 = Math.min(56, W * 0.14);
-  const r2 = Math.min(46, W * 0.12);
-  feed(circlePoints(W * 0.26, H * 0.58, r1, 42, 2000, 14, 5, 2));
-  feed(circlePoints(Math.min(W - r2 - 28, W * 0.70), H * 0.64, r2, 40, 3400, 15, 5, 2.4));
-  for (let i = 0; i < 6; i++) update(0.018);
-  armed = charges.length > 0;
-  aim = -Math.PI / 2;
-  decayLeft = SCORE.hold * 0.72;
+  apple.r = 34;
+  shots.push({
+    x: col, y: apple.y + apple.r + 28, px: col, py: apple.y + 70,
+    vx: 0, vy: -SCORE.bulletSpeed, koi: false, r: 4, life: 1,
+  });
+  shots.push({
+    x: col, y: H * 0.16, px: col, py: H * 0.2,
+    vx: 0, vy: -SCORE.bulletSpeed, koi: false, r: 4, life: 1,
+  });
+  rpm = 92;
+  rpmAnchor = 92;
+  decayLeft = SCORE.rpmDecay * 0.72;
+  lastCircle = { score: 92, tier: "perfect" };
+  charges = [
+    { score: 88, tier: "perfect" },
+    { score: 92, tier: "perfect" },
+  ];
+  recoil = 0.85;
   goldFlash = 0;
   lifeFlash = 0;
   shake = 0;
-  const now = performance.now();
-  trail = swipe.map((p, i) => ({
-    x: p.x, y: p.y, t: now - (swipe.length - i) * 12, hot: true,
-  }));
   frozen = true;
-  stampTrailFreeze();
 }
 
 resize();
@@ -2113,7 +2042,7 @@ requestAnimationFrame(frame);
 
 window.__CHI = {
   scoreLoop, analyzeAttempt, fitCircle, computeTurn,
-  chargeQuality, aimSpread, throwSpeed, previewLength, pierceOf, isKoi,
+  rpmFromScore, activeRpm,
   SCORE,
 };
 </script>
